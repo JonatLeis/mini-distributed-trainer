@@ -1,0 +1,3 @@
+torch>=2.1.0
+numpy
+ninja  # Build-Backend für torch.utils.cpp_extension.load() (fused_softmax JIT)

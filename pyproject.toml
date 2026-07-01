@@ -1,0 +1,15 @@
+[project]
+name = "my-dist-training-framework"
+version = "0.1.0"
+description = "Step-by-step distributed training framework with CUDA kernels"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.1.0",
+    "numpy",
+]
+
+[tool.uv]
+# uv manages only Python deps; the CUDA extension is compiled in a second step.
+# After `uv sync`, run:
+#   uv run python setup.py build_ext --inplace
+package = false

@@ -1,0 +1,17 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Dataset cache (auto-downloaded by stage_01_baseline/data.py on first run)
+.data/
+
+# Run outputs (profiles/ is intentionally NOT ignored — trace artifacts live there)
+logs/
+checkpoints/
