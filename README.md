@@ -1,14 +1,19 @@
-# my_dist_training_framework
+# My own distributed training framework — a playground for distributed training concepts & patterns
+
+**A note on authorship and tooling.** The core functionality in this repository is written by me. The ideas and techniques come from my university coursework and from my own curiosity and independent research. I used AI only for the final step before publishing: the README and the code comments were written with AI assistance, and the repository was cleaned up and prepared for release under my review and correction. The substance is mine, and AI helped me present it clearly.
+
+Im fully aware that there are many distributed training frameworks out there (DeepSpeed, FairScale, ColossalAI, …) and that this repo does not and probably wont ever compete with them. The goal of this repo is **not** to provide a perfectly engineered, production-ready distributed training framework, but to **demonstrate the core concepts of distributed training** and provide me with a playground to experiment with different communication patterns and their performance implications. The repo is therefore intentionally kept simple and educational, rather than feature-complete!
 
 A five-stage progression from single-GPU baseline to multi-node Tensor + Data Parallelism,
 built on raw PyTorch distributed primitives. Each stage isolates one concept so the
 implementation cost of every communication pattern is measurable in isolation.
 
-Runs on: NVIDIA A30 (sm\_80, 24 GB), SLURM cluster, PyTorch 2.4 / NCCL 2.20.
+Debugged and verified on: NVIDIA A30 (sm\_80, 24 GB), SLURM cluster, PyTorch 2.4 / NCCL 2.20.
+Disclaimer! Any values or measurements that might still be hidden somewhere in the repo were made in an incomplete state on the mentioned A30 gpus. However I lost access to the cluster and cannot reproduce or properly measure the results anymore. The repo is therefore committed as a **skeleton** with the measurement harness in place, but without any verified throughput or profiling numbers. I put _TBD_ placeholders in the tables below to indicate where the numbers will go once I can run the experiments again (most likely on a different cluster). The repo is therefore **not yet a complete, verified reference** — it is a work-in-progress that demonstrates the implementation and measurement methodology, but unfortunately without final measured numbers
 
 ---
 
-> ### 📊 Measurement status
+> ### Measurement status
 >
 > **Correctness is verified on real 2×A30 hardware** — the tensor-parallel and
 > data-parallel equivalence tests (`tests/`) pass on the cluster, and the
@@ -17,11 +22,8 @@ Runs on: NVIDIA A30 (sm\_80, 24 GB), SLURM cluster, PyTorch 2.4 / NCCL 2.20.
 > **Throughput and profiling numbers are not yet filled in.** The measurement
 > harness (NVTX instrumentation, `nsys`/`ncu` plumbing, benchmark scripts) is
 > complete and the tables below are deliberately left as `_TBD_` templates rather
-> than populated with unverified figures. The cluster is currently fully allocated,
-> so the reproducible A30 runs cannot be scheduled at the moment. **The numbers —
-> and their interpretation against the analysis hypotheses stated below — will be
-> added as soon as cluster access is available again.** Committing an honest
-> skeleton over invented measurements is a deliberate choice.
+> than populated with unverified figures. See the disclaimer above. TL;DR: the repo is a **skeleton** with the measurement harness in place, but without
+> any verified throughput or profiling numbers due to me losing access to the original cluster right when my measurement jobs were in the queue :(
 
 ---
 
@@ -145,60 +147,11 @@ measurement is wrong — fix it before drawing any conclusion.
 
 ---
 
-## Project layout
-
-```
-.
-├── core/
-│   ├── process_group.py   # init_dist(), TP/DP group creation, rank accessors
-│   └── comm.py            # tp_all_reduce/gather, dp_all_reduce — all NVTX-annotated
-│
-├── stage_01_baseline/
-│   ├── model.py           # GPT with optional fused-softmax CUDA kernel
-│   ├── data.py            # CharDataset (tinyshakespeare)
-│   └── train.py
-│
-├── stage_02_data_parallel/
-│   └── train.py           # --mode manual (per-param AllReduce hooks) | ddp
-│
-├── stage_03_tensor_parallel/
-│   ├── layers.py          # ColumnParallelLinear, RowParallelLinear, autograd fns
-│   ├── model.py           # ParallelGPT
-│   └── train.py
-│
-├── stage_04_tp_dp/
-│   └── train.py           # combined TP+DP, dp_all_reduce on gradients
-│
-├── stage_05_multi_node/
-│   └── train.py           # same as stage 4, launched via srun + c10d rendezvous
-│
-├── slurm/
-│   ├── common.sh          # NCCL env vars, venv activation, build_launch_prefix()
-│   ├── run_setup.sh       # one-time venv + CUDA extension build
-│   └── run_stage0{1..5}.sh
-│
-├── tests/
-│   ├── test_tp_correctness.py   # ParallelGPT loss == reference GPT loss
-│   ├── test_dp_correctness.py   # manual AllReduce grads == full-batch grads
-│   └── run_tests.sh
-│
-├── tools/
-│   ├── test_nccl.py       # minimal NCCL connectivity test (30 s timeout)
-│   ├── bench_softmax.py   # fused_softmax vs F.softmax bandwidth benchmark
-│   ├── profiler.py        # nsys/ncu ProfilingContext wrapper
-│   └── nvtx.py            # NVTX range helpers
-│
-├── csrc/                  # CUDA extension: fused online-softmax kernel
-└── setup_cluster.sh       # builds venv + CUDA extension on compute node
-```
-
----
-
 ## Key implementation details
 
 ### Tensor Parallelism (`stage_03_tensor_parallel/layers.py`)
 
-Megatron-LM Column→Row pattern: one AllReduce per layer instead of two.
+Megatron-LM Column -> Row pattern: one AllReduce per layer instead of two.
 
 ```
 X ─[ColumnParallel, gather=False]─▶ H_i ─[RowParallel]─▶ AllReduce ─▶ Y
@@ -355,31 +308,6 @@ full-batch single-GPU gradients. The identity holds exactly for `reduction='mean
 **Fused-softmax test**: checks the custom CUDA kernel against `F.softmax` for both the
 forward pass and the analytic backward; skips cleanly if no GPU / extension is present.
 
----
-
-## Cluster-specific NCCL configuration
-
-This cluster runs VMware virtualization with four A30s. Two issues required explicit fixes
-(both documented and explained in `slurm/common.sh`):
-
-**PCIe P2P false positive**: `can_device_access_peer()` returns True, but VMware intercepts
-the P2P transfers. NCCL attempted P2P and hung on ranks 2 and 3 (600 s timeout before abort).
-Diagnosed via `tools/test_nccl.py` (30 s timeout): Test A without fix → SIGABRT, Test B with
-`NCCL_P2P_DISABLE=1` → all ranks pass. Fix: `export NCCL_P2P_DISABLE=1`.
-
-**Missing InfiniBand RDMA driver**: IB interfaces are present (`ibp194s0`, `ibp195s0`, 10.20.0.x)
-but `libvmw_pvrdma` is not installed. NCCL probing them caused connection timeouts.
-Fix: `export NCCL_IB_DISABLE=1` + `export NCCL_SOCKET_IFNAME=eno1` (10 GbE Ethernet).
-
-```bash
-# slurm/common.sh — cluster-specific NCCL environment
-export NCCL_P2P_DISABLE=1          # VMware PCIe P2P false positive
-export NCCL_IB_DISABLE=1           # missing libvmw_pvrdma driver
-export NCCL_SOCKET_IFNAME=eno1     # force TCP over Ethernet (147.142.43.x)
-export NCCL_DEBUG=WARN
-export TORCH_NCCL_ASYNC_ERROR_HANDLING=1
-export TORCH_NCCL_AVOID_RECORD_STREAMS=1
-```
 
 ---
 
@@ -394,7 +322,7 @@ PROFILE_MODE=ncu  sbatch slurm/run_stage01.sh
 
 The `ProfilingContext` in `tools/profiler.py` wraps `cudaProfilerStart/Stop` to limit
 capture to a configurable warmup+steps window. NVTX ranges in `core/comm.py` annotate
-every collective: `comm/tp_allreduce`, `comm/dp_allreduce`, `comm/tp_allgather` appear
+every collective: `comm/tp_allreduce`, `comm/dp_allreduce`, `comm/tp_allgather` should appear
 directly above the corresponding `ncclAllReduce` / `ncclAllGather` kernels in Nsight Systems.
 
 In a Stage 4 profile you can see both communication types at different scales:
@@ -405,9 +333,60 @@ In a Stage 4 profile you can see both communication types at different scales:
 
 ## Reproducing on a different cluster
 
+It was quite the hustle to even get the A30 cluster to run NCCL correctly to even enable me debug the code, thats why the slurm scripts look very messy
+
 Replace the Spack CUDA path in `slurm/common.sh` and `slurm/run_setup.sh` with your
 local CUDA installation. The `cuda_to_wheel_tag` function in `setup_cluster.sh` maps
 driver CUDA version to the correct PyTorch wheel index automatically.
 
 If `NCCL_P2P_DISABLE` and `NCCL_IB_DISABLE` are not needed (bare-metal, real IB),
 unset them or set to 0 — NCCL will choose faster transport automatically.
+
+---
+
+## Project layout
+
+```
+.
+├── core/
+│   ├── process_group.py   # init_dist(), TP/DP group creation, rank accessors
+│   └── comm.py            # tp_all_reduce/gather, dp_all_reduce — all NVTX-annotated
+│
+├── stage_01_baseline/
+│   ├── model.py           # GPT with optional fused-softmax CUDA kernel
+│   ├── data.py            # CharDataset (tinyshakespeare)
+│   └── train.py
+│
+├── stage_02_data_parallel/
+│   └── train.py           # --mode manual (per-param AllReduce hooks) | ddp
+│
+├── stage_03_tensor_parallel/
+│   ├── layers.py          # ColumnParallelLinear, RowParallelLinear, autograd fns
+│   ├── model.py           # ParallelGPT
+│   └── train.py
+│
+├── stage_04_tp_dp/
+│   └── train.py           # combined TP+DP, dp_all_reduce on gradients
+│
+├── stage_05_multi_node/
+│   └── train.py           # same as stage 4, launched via srun + c10d rendezvous
+│
+├── slurm/
+│   ├── common.sh          # NCCL env vars, venv activation, build_launch_prefix()
+│   ├── run_setup.sh       # one-time venv + CUDA extension build
+│   └── run_stage0{1..5}.sh
+│
+├── tests/
+│   ├── test_tp_correctness.py   # ParallelGPT loss == reference GPT loss
+│   ├── test_dp_correctness.py   # manual AllReduce grads == full-batch grads
+│   └── run_tests.sh
+│
+├── tools/
+│   ├── test_nccl.py       # minimal NCCL connectivity test (30 s timeout)
+│   ├── bench_softmax.py   # fused_softmax vs F.softmax bandwidth benchmark
+│   ├── profiler.py        # nsys/ncu ProfilingContext wrapper
+│   └── nvtx.py            # NVTX range helpers
+│
+├── csrc/                  # CUDA extension: fused online-softmax kernel
+└── setup_cluster.sh       # builds venv + CUDA extension on compute node
+```
