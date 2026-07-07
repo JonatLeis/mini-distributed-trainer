@@ -1,7 +1,5 @@
-"""
-Stage 1 — single-GPU training baseline.
+"""Stage 1: single-GPU training baseline.
 
-Run:
     python stage_01_baseline/train.py
     python stage_01_baseline/train.py --device cuda:1 --n_layer 6
 """
@@ -13,7 +11,7 @@ from pathlib import Path
 
 import torch
 
-# Make project root importable when running this file directly
+# so `python stage_01_baseline/train.py` finds the project root
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from stage_01_baseline.data  import CharDataset, get_batch
@@ -53,11 +51,9 @@ def main():
     print(f"Device   : {device}")
     torch.manual_seed(args.seed)
 
-    # --- Dataset ---
     dataset = CharDataset(context_len=args.context_len)
     print(f"Dataset  : {len(dataset.data):,} chars  |  vocab_size={dataset.vocab_size}")
 
-    # --- Model ---
     cfg = GPTConfig(
         vocab_size  = dataset.vocab_size,
         context_len = args.context_len,
@@ -70,7 +66,6 @@ def main():
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95))
 
-    # --- Training loop ---
     model.train()
     t0 = time.perf_counter()
 
@@ -105,10 +100,10 @@ def main():
                 t0 = time.perf_counter()
 
             if prof.is_done(step):
-                print(f"Profiling abgeschlossen nach step {step}.")
+                print(f"Profiling done after step {step}.")
                 break
 
-    # --- Quick generation sample ---
+    # quick sample to eyeball that it learned something
     model.eval()
     seed_text = "\n"
     seed_ids  = torch.tensor(

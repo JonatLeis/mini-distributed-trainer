@@ -1,15 +1,9 @@
-"""
-Thin wrappers around torch.distributed communication ops.
+"""Thin wrappers around torch.distributed comm ops.
 
-Stage 1 doesn't call any of these — they become active in Stage 3+.
-Having them here keeps the model code clean: a tensor-parallel layer
-just calls tp_all_reduce() without caring about group handles.
-
-NVTX-Ranges sind in jede Kommunikationsoperation eingebettet.
-In Nsight Systems erscheinen sie als:
-  "comm/tp_allreduce"  →  direkt über dem ncclAllReduce-Kernel
-  "comm/tp_allgather"  →  direkt über dem ncclAllGather-Kernel
-So sieht man sofort welcher Python-Aufruf welche NCCL-Operationen auslöst.
+Dead until stage 3, but keeping them here means the TP layers just call
+tp_all_reduce() and never touch group handles. Every op is NVTX-wrapped
+(e.g. "comm/tp_allreduce") so nsys shows which python call fired which
+NCCL kernel.
 """
 
 import torch
@@ -63,7 +57,7 @@ def all_gather_along_last_dim(
     return torch.cat(shards, dim=-1)
 
 
-# --- Convenience wrappers scoped to TP / DP groups ---
+# convenience wrappers scoped to the TP / DP groups
 
 def tp_all_reduce(tensor: torch.Tensor) -> torch.Tensor:
     _push("comm/tp_allreduce")

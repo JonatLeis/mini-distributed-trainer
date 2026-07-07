@@ -1,10 +1,7 @@
-"""
-GPT-tiny — single-GPU baseline.
+"""GPT-tiny, single-GPU baseline. Pre-norm decoder, same as GPT-2.
 
-Architecture: pre-norm Transformer decoder (same as GPT-2).
-This model is intentionally written to be easy to tensor-parallelise later:
-  - CausalSelfAttention  →  Stage 3: split QKV across GPUs by head
-  - MLP                  →  Stage 3: column-parallel fc1, row-parallel fc2
+Written to be easy to shard in stage 3: attention splits QKV by head,
+MLP becomes column-parallel fc1 + row-parallel fc2.
 """
 
 import math
@@ -14,40 +11,27 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-# --- Optional fused softmax CUDA kernel ---------------------------------
-# The softmax path is shared with the tensor-parallel attention (stage 3) via
-# core.fused_softmax: when the custom CUDA kernel is available both use it,
-# otherwise both fall back to F.softmax. JIT-built on first import; if the host
-# compiler is incompatible with the cluster's CUDA version (e.g. CUDA 12.1 +
-# g++ 14 on Debian 13), the build fails silently and F.softmax is used.
-# Set DIST_TRAIN_EXT_VERBOSE=1 to see build details.
-
+# shared softmax path with stage-3 TP attention (custom kernel or F.softmax
+# fallback), so both models run the exact same code. See core/fused_softmax.
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from core.fused_softmax import fused_softmax as _softmax
 
 
-# --- Model config --------------------------------------------------------
-
 @dataclass
 class GPTConfig:
-    vocab_size:  int   = 65      # tinyshakespeare default (~65 unique chars)
+    vocab_size:  int   = 65      # tinyshakespeare has ~65 unique chars
     context_len: int   = 128
     n_embd:      int   = 256
-    n_head:      int   = 8       # must divide n_embd evenly
+    n_head:      int   = 8       # has to divide n_embd
     n_layer:     int   = 4
     dropout:     float = 0.1
 
 
-# --- Building blocks -----------------------------------------------------
-
 class CausalSelfAttention(nn.Module):
-    """Multi-head causal self-attention.
-
-    Stage-3 note: this entire module will be replaced by a tensor-parallel
-    version that splits the n_head dimension across GPUs.
-    """
+    """Multi-head causal self-attention. Stage 3 swaps this for a TP version
+    that splits n_head across GPUs."""
 
     def __init__(self, cfg: GPTConfig):
         super().__init__()
@@ -57,13 +41,13 @@ class CausalSelfAttention(nn.Module):
         self.hd      = cfg.n_embd // cfg.n_head   # head_dim
         self.scale   = self.hd ** -0.5
 
-        # Fused QKV projection — one matmul instead of three
+        # fused QKV: one matmul instead of three
         self.qkv      = nn.Linear(cfg.n_embd, 3 * cfg.n_embd, bias=False)
         self.out_proj = nn.Linear(cfg.n_embd, cfg.n_embd,     bias=False)
         self.attn_drop  = nn.Dropout(cfg.dropout)
         self.resid_drop = nn.Dropout(cfg.dropout)
 
-        # Causal mask: lower-triangular, registered as buffer (moves with .to(device))
+        # lower-triangular causal mask, buffer so it follows .to(device)
         self.register_buffer(
             "mask",
             torch.tril(torch.ones(cfg.context_len, cfg.context_len))
@@ -73,16 +57,16 @@ class CausalSelfAttention(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         B, T, C = x.shape
 
-        # (B, T, 3C) → three (B, T, C) tensors
+        # (B, T, 3C) -> three (B, T, C)
         q, k, v = self.qkv(x).split(self.n_embd, dim=-1)
 
-        # Reshape to (B, n_head, T, head_dim) for batched matmul
+        # (B, n_head, T, head_dim) for the batched matmul
         def _split_heads(t):
             return t.view(B, T, self.n_head, self.hd).transpose(1, 2)
 
         q, k, v = _split_heads(q), _split_heads(k), _split_heads(v)
 
-        # Scaled dot-product attention with causal mask
+        # scaled dot-product attention, causal
         attn = (q @ k.transpose(-2, -1)) * self.scale          # (B, nh, T, T)
         attn = attn.masked_fill(self.mask[:, :, :T, :T] == 0, float("-inf"))
         attn = _softmax(attn)
@@ -93,11 +77,8 @@ class CausalSelfAttention(nn.Module):
 
 
 class MLP(nn.Module):
-    """Position-wise feed-forward network (hidden = 4 * n_embd).
-
-    Stage-3 note: fc1 becomes ColumnParallelLinear,
-                  fc2 becomes RowParallelLinear.
-    """
+    """Position-wise FFN, hidden = 4*n_embd. Stage 3: fc1 -> ColumnParallel,
+    fc2 -> RowParallel."""
 
     def __init__(self, cfg: GPTConfig):
         super().__init__()
@@ -119,8 +100,8 @@ class TransformerBlock(nn.Module):
         self.mlp  = MLP(cfg)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x + self.attn(self.ln1(x))   # residual + pre-norm attention
-        x = x + self.mlp(self.ln2(x))    # residual + pre-norm MLP
+        x = x + self.attn(self.ln1(x))   # pre-norm attn + residual
+        x = x + self.mlp(self.ln2(x))    # pre-norm MLP + residual
         return x
 
 
@@ -136,7 +117,7 @@ class GPT(nn.Module):
         self.blocks = nn.ModuleList([TransformerBlock(cfg) for _ in range(cfg.n_layer)])
         self.ln_f   = nn.LayerNorm(cfg.n_embd)
 
-        # Language model head — weight-tied with token embedding (standard trick)
+        # LM head, weight-tied with the token embedding
         self.head        = nn.Linear(cfg.n_embd, cfg.vocab_size, bias=False)
         self.head.weight = self.tok_emb.weight
 

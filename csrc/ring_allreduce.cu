@@ -1,32 +1,18 @@
 /*
- * Ring All-Reduce — single-process, multi-GPU (CUDA P2P)
+ * Ring all-reduce, single-process multi-GPU over CUDA P2P.
  *
- * Warum Ring statt naivem Reduce-to-rank-0?
+ * Ring beats naive reduce-to-rank-0 because no single link is the bottleneck:
+ * every link moves the same 2*(N-1)/N * data, and that stays constant as N
+ * grows. Great fit for NVLink / PCIe rings.
  *
- *   Naiv:  Rank 0 empfängt N-1 Tensoren → Rank-0-Link ist Bottleneck.
- *          Kommunikationsvolumen = 2*(N-1)/N * data  (wächst mit N)
+ * Tensor split into N chunks, ring GPU0 -> GPU1 -> ... -> GPU0:
+ *   Phase 1, reduce-scatter (N-1 steps): each GPU keeps accumulating one chunk
+ *     until GPU i owns chunk (i+1)%N fully reduced.
+ *   Phase 2, all-gather (N-1 steps): pass those finished chunks around the ring
+ *     until everyone has the whole reduced tensor.
  *
- *   Ring:  Jede Verbindung trägt gleich viel Last.
- *          Kommunikationsvolumen = 2*(N-1)/N * data  (UNABHÄNGIG von N!)
- *          → Optimal für NVLink / PCIe-Ringe.
- *
- * Ablauf (N GPUs, Tensor aufgeteilt in N Chunks):
- *
- *   GPU 0 ──→ GPU 1 ──→ GPU 2 ──→ GPU 3
- *    ↑                              │
- *    └──────────────────────────────┘
- *
- *   Phase 1 — Reduce-Scatter (N-1 Schritte):
- *     Jede GPU akkumuliert einen fremden Chunk über mehrere Runden.
- *     Am Ende: GPU i hat Chunk (i+1)%N vollständig reduziert.
- *
- *   Phase 2 — All-Gather (N-1 Schritte):
- *     Jede GPU verteilt ihren fertig reduzierten Chunk im Ring.
- *     Am Ende: alle GPUs haben den vollständig reduzierten Tensor.
- *
- * Diese Datei implementiert den Algorithmus mit CUDA Peer-to-Peer Speicherzugriff.
- * NCCL macht exakt dasselbe — optimiert mit Pipelining über NVLink.
- * Diese Implementierung ist bewusst einfach (synchrone Schritte) für Verständlichkeit.
+ * Same thing NCCL does, minus the NVLink pipelining. Kept deliberately dumb
+ * (synchronous steps) so the algorithm is readable.
  */
 
 #include <cuda_runtime.h>
@@ -34,9 +20,7 @@
 #include <vector>
 #include <stdexcept>
 
-// ---------------------------------------------------------------------------
-// Kernel: elementweise Addition (für Reduce-Scatter Akkumulation)
-// ---------------------------------------------------------------------------
+// elementwise add, for the reduce-scatter accumulation
 
 __global__ void add_inplace_kernel(float* __restrict__ dst,
                                    const float* __restrict__ src,
@@ -46,9 +30,7 @@ __global__ void add_inplace_kernel(float* __restrict__ dst,
     if (i < n) dst[i] += src[i];
 }
 
-// ---------------------------------------------------------------------------
-// P2P-Setup: alle GPU-Paare gegenseitig zugänglich machen
-// ---------------------------------------------------------------------------
+// P2P setup: let every GPU pair reach each other's memory
 
 static void enable_peer_access(int n_gpus)
 {
@@ -59,7 +41,7 @@ static void enable_peer_access(int n_gpus)
             int can;
             cudaDeviceCanAccessPeer(&can, i, j);
             if (can) {
-                // Ignoriere Fehler falls P2P bereits aktiv
+                // ignore the error if P2P is already on
                 cudaError_t err = cudaDeviceEnablePeerAccess(j, 0);
                 if (err != cudaSuccess && err != cudaErrorPeerAccessAlreadyEnabled)
                     throw std::runtime_error("cudaDeviceEnablePeerAccess failed");
@@ -68,26 +50,21 @@ static void enable_peer_access(int n_gpus)
     }
 }
 
-// ---------------------------------------------------------------------------
-// Ring All-Reduce (float32, in-place)
-//
-// device_ptrs[i] muss auf GPU i allokiert sein.
-// n_elements: Anzahl floats pro Tensor.
-// ---------------------------------------------------------------------------
-
+// Ring all-reduce, float32, in-place.
+// device_ptrs[i] must live on GPU i; n_elements = floats per tensor.
 static void ring_allreduce_impl(float** device_ptrs, int n_gpus, int n_elements)
 {
-    // Chunk-Größe: gleichmäßig aufteilen (letzter Chunk kann kleiner sein)
+    // even split, last chunk may be smaller
     int chunk = (n_elements + n_gpus - 1) / n_gpus;
 
-    // Ein temporärer Empfangspuffer pro GPU (für akkumulierten Eingang)
+    // one scratch recv buffer per GPU for the incoming chunk
     std::vector<float*> recv_buf(n_gpus, nullptr);
     for (int i = 0; i < n_gpus; i++) {
         cudaSetDevice(i);
         cudaMalloc(&recv_buf[i], (size_t)chunk * sizeof(float));
     }
 
-    // Ein CUDA-Stream pro GPU (parallele, nicht-blockierende Transfers)
+    // one stream per GPU for parallel non-blocking transfers
     std::vector<cudaStream_t> streams(n_gpus);
     for (int i = 0; i < n_gpus; i++) {
         cudaSetDevice(i);
@@ -101,14 +78,8 @@ static void ring_allreduce_impl(float** device_ptrs, int n_gpus, int n_elements)
         }
     };
 
-    // -----------------------------------------------------------------------
-    // Phase 1: Reduce-Scatter
-    //
-    // Schritt s (s = 0 … N-2):
-    //   GPU i  sendet  Chunk (i - s + N) % N  →  GPU (i+1) % N
-    //   GPU i  empfängt Chunk (i - s - 1 + N) % N  von GPU (i-1) % N
-    //   GPU i  akkumuliert: device_ptrs[i][empfangener Chunk] += recv_buf[i]
-    // -----------------------------------------------------------------------
+    // Phase 1: reduce-scatter. Step s (0..N-2): GPU i sends chunk (i-s+N)%N to
+    // its right neighbor, receives one from the left, and adds it in.
     for (int step = 0; step < n_gpus - 1; step++) {
         for (int i = 0; i < n_gpus; i++) {
             int src_gpu    = (i - 1 + n_gpus) % n_gpus;
@@ -117,7 +88,7 @@ static void ring_allreduce_impl(float** device_ptrs, int n_gpus, int n_elements)
             int this_chunk = std::min(chunk, n_elements - offset);
             if (this_chunk <= 0) continue;
 
-            // Empfange Chunk von linkem Nachbarn in temporären Puffer
+            // pull the chunk from the left neighbor into scratch
             cudaSetDevice(i);
             cudaMemcpyPeerAsync(
                 recv_buf[i], i,
@@ -128,7 +99,7 @@ static void ring_allreduce_impl(float** device_ptrs, int n_gpus, int n_elements)
         }
         sync_all();
 
-        // Akkumuliere: dst_chunk += recv_chunk
+        // dst_chunk += recv_chunk
         for (int i = 0; i < n_gpus; i++) {
             int chunk_idx  = (i - step - 1 + n_gpus) % n_gpus;
             int offset     = chunk_idx * chunk;
@@ -144,15 +115,9 @@ static void ring_allreduce_impl(float** device_ptrs, int n_gpus, int n_elements)
         sync_all();
     }
 
-    // -----------------------------------------------------------------------
-    // Phase 2: All-Gather
-    //
-    // Nach Phase 1 besitzt GPU i den vollständig reduzierten Chunk (i+1)%N.
-    //
-    // Schritt s (s = 0 … N-2):
-    //   GPU i  sendet  Chunk (i + 1 - s + N) % N  →  GPU (i+1) % N
-    //   (kein Akkumulieren nötig — einfaches Kopieren)
-    // -----------------------------------------------------------------------
+    // Phase 2: all-gather. GPU i now owns the finished chunk (i+1)%N; step s
+    // (0..N-2) forwards chunk (i+1-s+N)%N to the right neighbor. Just copies,
+    // no accumulation.
     for (int step = 0; step < n_gpus - 1; step++) {
         for (int i = 0; i < n_gpus; i++) {
             int dst_gpu    = (i + 1) % n_gpus;
@@ -161,7 +126,7 @@ static void ring_allreduce_impl(float** device_ptrs, int n_gpus, int n_elements)
             int this_chunk = std::min(chunk, n_elements - offset);
             if (this_chunk <= 0) continue;
 
-            // Direkt in den Zielpuffer des rechten Nachbarn schreiben (P2P)
+            // write straight into the right neighbor's buffer over P2P
             cudaSetDevice(i);
             cudaMemcpyPeerAsync(
                 device_ptrs[dst_gpu] + offset, dst_gpu,
@@ -173,7 +138,7 @@ static void ring_allreduce_impl(float** device_ptrs, int n_gpus, int n_elements)
         sync_all();
     }
 
-    // Cleanup
+    // cleanup
     for (int i = 0; i < n_gpus; i++) {
         cudaSetDevice(i);
         cudaFree(recv_buf[i]);
@@ -181,9 +146,7 @@ static void ring_allreduce_impl(float** device_ptrs, int n_gpus, int n_elements)
     }
 }
 
-// ---------------------------------------------------------------------------
-// Python-Interface: nimmt List[torch.Tensor], eine pro GPU
-// ---------------------------------------------------------------------------
+// python entry point: one tensor per GPU
 
 void ring_allreduce(std::vector<torch::Tensor>& tensors)
 {
@@ -196,7 +159,7 @@ void ring_allreduce(std::vector<torch::Tensor>& tensors)
         TORCH_CHECK(tensors[i].is_contiguous(),   "tensor ", i, " is not contiguous");
         TORCH_CHECK(tensors[i].scalar_type() == at::kFloat, "only float32 supported");
         TORCH_CHECK(tensors[i].numel() == n_elements, "all tensors must have same size");
-        // Prüfe ob tensor[i] auf GPU i liegt
+        // tensor i has to sit on GPU i
         TORCH_CHECK(tensors[i].get_device() == i,
                     "tensor ", i, " must be on cuda:", i);
     }

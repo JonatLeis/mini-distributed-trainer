@@ -1,12 +1,9 @@
-"""
-Stage 2 — Data Parallelism, two flavours:
+"""Stage 2: data parallelism, two flavours.
 
-  --mode manual   Gradient AllReduce per hand (Gradient-Hook auf jedem Parameter).
-                  Zeigt was DDP intern tut.
+  --mode manual   gradient all-reduce by hand (a hook per param). Shows what
+                  DDP does under the hood.
+  --mode ddp      the real nn.parallel.DistributedDataParallel.
 
-  --mode ddp      nn.parallel.DistributedDataParallel — die Produktionsvariante.
-
-Launch (z.B. 2 GPUs auf einer Node):
     torchrun --standalone --nproc_per_node=2 stage_02_data_parallel/train.py
     torchrun --standalone --nproc_per_node=2 stage_02_data_parallel/train.py --mode ddp
 """
@@ -27,15 +24,11 @@ from stage_01_baseline.model import GPT, GPTConfig
 from tools.profiler          import ProfilingContext, add_profiling_args
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
 def setup_dist() -> tuple[int, int]:
     dist.init_process_group(backend="nccl")
     rank       = dist.get_rank()
     world_size = dist.get_world_size()
-    torch.cuda.set_device(rank)   # jeder Rank bekommt "seine" GPU
+    torch.cuda.set_device(rank)   # each rank pins its own GPU
     return rank, world_size
 
 
@@ -43,23 +36,18 @@ def cleanup_dist():
     dist.destroy_process_group()
 
 
-# ---------------------------------------------------------------------------
-# Manual gradient sync
-#
-# Warum Hooks statt "average nach loss.backward()"?
-# DDP überlappet die AllReduce-Kommunikation mit dem Backward-Pass:
-# während der Gradient von Layer N noch berechnet wird, wird Layer N+1
-# schon übertragen. Hooks auf die Parameter ermöglichen genau das.
-# ---------------------------------------------------------------------------
+# Manual gradient sync. Why hooks instead of averaging after loss.backward()?
+# Because a per-param hook fires the moment that grad is ready, so the all-reduce
+# for layer N overlaps with the backward of layer N-1. That overlap is the whole
+# point of DDP.
 
 def register_grad_sync_hooks(model: nn.Module, world_size: int) -> list:
-    """Registriert einen AllReduce-Hook für jeden Parameter."""
+    """One all-reduce hook per parameter."""
     hooks = []
 
     def make_hook(param):
         def hook(grad):
-            # AllReduce summiert die Gradienten aller Ranks;
-            # Division durch world_size macht daraus den Durchschnitt.
+            # sum grads across ranks, divide to get the mean
             dist.all_reduce(grad, op=dist.ReduceOp.SUM)
             grad.div_(world_size)
             return grad
@@ -78,10 +66,7 @@ def remove_hooks(hooks: list):
         h.remove()
 
 
-# ---------------------------------------------------------------------------
-# Training loop (shared between manual and DDP mode)
-# ---------------------------------------------------------------------------
-
+# training loop, shared by manual and DDP mode
 def train_loop(model, optimizer, dataset, args, rank, world_size):
     model.train()
     device = next(model.parameters()).device
@@ -121,10 +106,6 @@ def train_loop(model, optimizer, dataset, args, rank, world_size):
                 break
 
 
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
-
 def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument("--mode",          choices=["manual", "ddp"], default="manual")
@@ -146,7 +127,7 @@ def main():
     args              = parse_args()
     rank, world_size  = setup_dist()
     device            = torch.device(f"cuda:{rank}")
-    torch.manual_seed(args.seed + rank)   # verschiedene Samples pro Rank
+    torch.manual_seed(args.seed + rank)   # different samples per rank
 
     dataset = CharDataset(context_len=args.context_len)
 
@@ -158,7 +139,7 @@ def main():
         n_layer     = args.n_layer,
     )
 
-    # Alle Ranks starten mit identischen Gewichten (same seed vor model init)
+    # same seed before init so every rank starts from identical weights
     torch.manual_seed(args.seed)
     model = GPT(cfg).to(device)
 
@@ -168,9 +149,8 @@ def main():
         print(f"Model    : {model.num_params():,} parameters")
         print(f"Eff. batch: {args.batch_size * world_size}")
 
-    # Broadcast der initialen Gewichte von Rank 0 an alle anderen Ranks.
-    # Stellt sicher dass alle mit exakt denselben Parametern starten,
-    # auch wenn Initialisierung nicht deterministisch war.
+    # broadcast rank 0's weights to everyone, belt-and-suspenders in case init
+    # wasn't deterministic
     for param in model.parameters():
         dist.broadcast(param.data, src=0)
 
@@ -181,8 +161,7 @@ def main():
         remove_hooks(hooks)
 
     else:  # ddp
-        # torch internal DDP wrapped model: registriert intern Gradient-Hooks + optimiert
-        # Kommunikation (Bucketing, Overlap mit Backward).
+        # DDP does the same hook trick internally, plus bucketing and overlap
         ddp_model = nn.parallel.DistributedDataParallel(model, device_ids=[rank])
         optimizer = torch.optim.AdamW(ddp_model.parameters(), lr=args.lr, betas=(0.9, 0.95))
         train_loop(ddp_model, optimizer, dataset, args, rank, world_size)

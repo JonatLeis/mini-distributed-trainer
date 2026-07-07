@@ -1,15 +1,8 @@
-"""
-Visualisiert die Gewichtsverteilung im Tensor-Parallel-Modell.
+"""Shows how the weights spread across a tensor-parallel model. For each tp_size:
+per-param table (full shape vs GPU shape vs type), per-GPU memory with ASCII
+bars, an ASCII column->row split for one block, and the comm cost per step.
+Runs without a GPU or torch.distributed.
 
-Zeigt für jede tp_size:
-  - Pro-Parameter-Tabelle: Full-Shape vs. GPU-Shape vs. Typ (repliziert / column / row)
-  - GPU-Speicherbedarf mit ASCII-Balkendiagramm
-  - ASCII-Diagramm des Column→Row-Splits für einen Transformer-Block
-  - Kommunikationsaufwand pro Trainingsschritt
-
-Läuft ohne GPU und ohne torch.distributed.
-
-Usage:
     python tools/visualize_tp.py
     python tools/visualize_tp.py --n_embd 512 --n_head 8 --n_layer 4 --tp_sizes 1,2,4,8
 """
@@ -23,7 +16,7 @@ from typing import Literal
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-# ANSI Farben
+# ANSI colors
 _R  = "\033[0m"       # reset
 _B  = "\033[1m"       # bold
 _DIM = "\033[2m"      # dim
@@ -33,14 +26,12 @@ _YELLOW = "\033[33m"
 _BLUE   = "\033[34m"
 _RED    = "\033[31m"
 
-TP_COLOR   = _CYAN    # Tensor-Parallel Gewichte
-REP_COLOR  = _YELLOW  # Replizierte Gewichte
-COMM_COLOR = _RED     # Kommunikationspunkte
+TP_COLOR   = _CYAN    # tensor-parallel weights
+REP_COLOR  = _YELLOW  # replicated weights
+COMM_COLOR = _RED     # comm points
 
 
-# ---------------------------------------------------------------------------
-# Modell-Beschreibung (ohne echtes torch.distributed)
-# ---------------------------------------------------------------------------
+# model description, no real torch.distributed
 
 @dataclass
 class GPTConfig:
@@ -62,10 +53,10 @@ class ParamInfo:
         if self.kind == "replicated" or self.kind == "bias_replicated":
             return self.full_shape
         if self.kind == "column_parallel":
-            # Ausgabe-Dimension (dim 0) aufgeteilt
+            # split the output dim (dim 0)
             return (self.full_shape[0] // tp_size,) + self.full_shape[1:]
         if self.kind == "row_parallel":
-            # Eingabe-Dimension (dim 1) aufgeteilt
+            # split the input dim (dim 1)
             return self.full_shape[:1] + (self.full_shape[1] // tp_size,) + self.full_shape[2:]
         return self.full_shape
 
@@ -81,64 +72,62 @@ class ParamInfo:
 
 
 def build_param_table(cfg: GPTConfig) -> list[ParamInfo]:
-    """Listet alle Parameter des ParallelGPT mit ihren Shapes und Typen."""
+    """Every ParallelGPT param with its shape and type."""
     params = []
 
     params.append(ParamInfo("tok_emb.weight",
         (cfg.vocab_size, cfg.n_embd), "replicated",
-        "Token-Embedding — repliziert (jeder Rank braucht alle Tokens)"))
+        "token embedding, replicated (every rank needs all tokens)"))
     params.append(ParamInfo("pos_emb.weight",
         (cfg.context_len, cfg.n_embd), "replicated",
-        "Positions-Embedding — repliziert"))
+        "positional embedding, replicated"))
 
     for i in range(cfg.n_layer):
         b = f"blocks.{i}"
         hd = cfg.n_embd // cfg.n_head
 
         params.append(ParamInfo(f"{b}.ln1.weight", (cfg.n_embd,), "replicated",
-            "LayerNorm γ — repliziert"))
+            "LayerNorm gamma, replicated"))
         params.append(ParamInfo(f"{b}.ln1.bias",   (cfg.n_embd,), "replicated",
-            "LayerNorm β — repliziert"))
+            "LayerNorm beta, replicated"))
 
-        # Attention: q/k/v = drei separate ColumnParallel, out_proj = RowParallel
+        # attention: q/k/v are three separate ColumnParallel, out_proj is RowParallel
         for proj in ("q", "k", "v"):
             params.append(ParamInfo(f"{b}.attn.{proj}_proj.weight",
                 (cfg.n_embd, cfg.n_embd), "column_parallel",
-                f"{proj.upper()}-Projektion — spaltenweise geteilt "
-                f"({cfg.n_head} Heads → je {cfg.n_head}//tp Heads/GPU)"))
+                f"{proj.upper()} projection, column-split "
+                f"({cfg.n_head} heads -> {cfg.n_head}//tp heads/GPU)"))
         params.append(ParamInfo(f"{b}.attn.out_proj.weight",
             (cfg.n_embd, cfg.n_embd), "row_parallel",
-            "Output-Projektion — zeilenweise geteilt → AllReduce"))
+            "output projection, row-split -> AllReduce"))
 
         params.append(ParamInfo(f"{b}.ln2.weight", (cfg.n_embd,), "replicated",
-            "LayerNorm γ — repliziert"))
+            "LayerNorm gamma, replicated"))
         params.append(ParamInfo(f"{b}.ln2.bias",   (cfg.n_embd,), "replicated",
-            "LayerNorm β — repliziert"))
+            "LayerNorm beta, replicated"))
 
         # MLP: fc1 = ColumnParallel, fc2 = RowParallel
         params.append(ParamInfo(f"{b}.mlp.fc1.weight",
             (4 * cfg.n_embd, cfg.n_embd), "column_parallel",
-            "MLP FC1 — spaltenweise geteilt (4·n_embd → je 4·n_embd//tp/GPU)"))
+            "MLP fc1, column-split (4*n_embd -> 4*n_embd//tp per GPU)"))
         params.append(ParamInfo(f"{b}.mlp.fc1.bias",
             (4 * cfg.n_embd,), "column_parallel",
-            "MLP FC1 Bias — aufgeteilt"))
+            "MLP fc1 bias, split"))
         params.append(ParamInfo(f"{b}.mlp.fc2.weight",
             (cfg.n_embd, 4 * cfg.n_embd), "row_parallel",
-            "MLP FC2 — zeilenweise geteilt → AllReduce"))
+            "MLP fc2, row-split -> AllReduce"))
         params.append(ParamInfo(f"{b}.mlp.fc2.bias",
             (cfg.n_embd,), "replicated",
-            "MLP FC2 Bias — repliziert (nach AllReduce addiert)"))
+            "MLP fc2 bias, replicated (added after AllReduce)"))
 
-    params.append(ParamInfo("ln_f.weight", (cfg.n_embd,), "replicated", "Final LN γ"))
-    params.append(ParamInfo("ln_f.bias",   (cfg.n_embd,), "replicated", "Final LN β"))
-    # head.weight ist weight-tied mit tok_emb, zählt daher nicht extra
+    params.append(ParamInfo("ln_f.weight", (cfg.n_embd,), "replicated", "final LN gamma"))
+    params.append(ParamInfo("ln_f.bias",   (cfg.n_embd,), "replicated", "final LN beta"))
+    # head.weight is tied to tok_emb, so it doesn't count twice
 
     return params
 
 
-# ---------------------------------------------------------------------------
-# Darstellungs-Hilfsfunktionen
-# ---------------------------------------------------------------------------
+# formatting helpers
 
 def fmt_shape(shape: tuple) -> str:
     return "(" + ", ".join(str(d) for d in shape) + ")"
@@ -163,9 +152,7 @@ def kind_label(kind: str) -> str:
     return f"{_DIM}bias         {_R}"
 
 
-# ---------------------------------------------------------------------------
-# Print-Funktionen
-# ---------------------------------------------------------------------------
+# print functions
 
 def print_header(cfg: GPTConfig, tp_size: int):
     w = 82
@@ -211,36 +198,36 @@ def print_memory_breakdown(params: list[ParamInfo], tp_size: int, cfg: GPTConfig
         print(f"  GPU {rank}  {fmt_bytes(total):>9}  {bar(total, full_total, 35)}")
 
     print()
-    print(f"  {REP_COLOR}▓{_R} Repliziert : {fmt_bytes(rep_bytes):>9}  "
-          f"(identisch auf allen Ranks)")
-    print(f"  {TP_COLOR}▓{_R} TP-Gewichte: {fmt_bytes(tp_bytes):>9}  "
-          f"(1/{tp_size} der Vollgröße)")
+    print(f"  {REP_COLOR}▓{_R} Replicated : {fmt_bytes(rep_bytes):>9}  "
+          f"(identical on every rank)")
+    print(f"  {TP_COLOR}▓{_R} TP weights : {fmt_bytes(tp_bytes):>9}  "
+          f"(1/{tp_size} of full size)")
     print(f"  {'─'*36}")
-    print(f"  Total/Rank : {fmt_bytes(total):>9}  "
-          f"vs {fmt_bytes(full_total)} ohne TP  "
+    print(f"  Total/rank : {fmt_bytes(total):>9}  "
+          f"vs {fmt_bytes(full_total)} without TP  "
           f"({100*total/full_total:.0f}%)")
 
     if tp_size > 1:
         tp_savings = full_total - total
-        print(f"  Einsparung : {fmt_bytes(tp_savings):>9}  "
-              f"pro GPU gegenüber tp_size=1")
+        print(f"  Saved      : {fmt_bytes(tp_savings):>9}  "
+              f"per GPU vs tp_size=1")
 
 
 def print_attention_split(cfg: GPTConfig, tp_size: int):
-    """ASCII-Visualisierung des Column→Row Splits für einen Attention-Block."""
+    """ASCII of the column->row split for one attention block."""
     C = cfg.n_embd
     H = cfg.n_head
-    hl = H // tp_size   # Heads pro Rank
+    hl = H // tp_size   # heads per rank
     hd = C // H         # head_dim
 
-    print(f"\n{_B}Column→Row Split: blocks.0.attn (n_embd={C}, n_head={H}){_R}")
+    print(f"\n{_B}Column->Row split: blocks.0.attn (n_embd={C}, n_head={H}){_R}")
     print("─" * 72)
 
-    # Q/K/V: drei separate (C, C) ColumnParallel-Projektionen
+    # q/k/v: three separate (C, C) ColumnParallel projections
     proj_full = (C, C)
     proj_gpu  = (C // tp_size, C)
-    print(f"\n  q/k/v_proj (je):  Full {fmt_shape(proj_full)} → {TP_COLOR}{fmt_shape(proj_gpu)} per GPU{_R}")
-    print(f"  (kontiguierlicher Spalten-Split ist head-aligned: je {hl} Heads × {hd} dim/GPU)\n")
+    print(f"\n  q/k/v_proj (each): full {fmt_shape(proj_full)} -> {TP_COLOR}{fmt_shape(proj_gpu)} per GPU{_R}")
+    print(f"  (contiguous column split is head-aligned: {hl} heads x {hd} dim/GPU)\n")
 
     col_w = max(8, (36 // tp_size) - 1)
 
@@ -260,18 +247,18 @@ def print_attention_split(cfg: GPTConfig, tp_size: int):
 
     print("  " + "  ".join("└" + "─" * (col_w - 2) + "┘" for _ in range(tp_size)))
 
-    print(f"\n            ↓  Attention (lokal, kein Kommunikations-Overhead)")
-    print(f"            ↓  Ausgabe: (B, T, {C // tp_size}) pro GPU")
-    print(f"\n  out_proj: Row-Parallel  {fmt_shape((C, C // tp_size))} per GPU")
-    print(f"            ↓  {COMM_COLOR}AllReduce{_R}  → (B, T, {C}) vollständig auf allen GPUs")
+    print(f"\n            v  attention (local, no comm)")
+    print(f"            v  output: (B, T, {C // tp_size}) per GPU")
+    print(f"\n  out_proj: row-parallel  {fmt_shape((C, C // tp_size))} per GPU")
+    print(f"            v  {COMM_COLOR}AllReduce{_R}  -> (B, T, {C}) full on every GPU")
 
 
 def print_mlp_split(cfg: GPTConfig, tp_size: int):
-    """ASCII-Visualisierung des Column→Row Splits für einen MLP-Block."""
+    """ASCII of the column->row split for one MLP block."""
     C    = cfg.n_embd
     C4   = 4 * C
 
-    print(f"\n{_B}Column→Row Split: blocks.0.mlp (n_embd={C}){_R}")
+    print(f"\n{_B}Column->Row split: blocks.0.mlp (n_embd={C}){_R}")
     print("─" * 72)
 
     fc1_full = (C4, C)
@@ -279,7 +266,7 @@ def print_mlp_split(cfg: GPTConfig, tp_size: int):
     fc2_full = (C, C4)
     fc2_gpu  = (C, C4 // tp_size)
 
-    print(f"\n  Eingang: (B, T, {C}) — repliziert auf allen Ranks\n")
+    print(f"\n  input: (B, T, {C}), replicated on every rank\n")
 
     col_w = max(8, (36 // tp_size) - 1)
     head_cells = [f"GPU {r}" for r in range(tp_size)]
@@ -296,7 +283,7 @@ def print_mlp_split(cfg: GPTConfig, tp_size: int):
     print("  " + "  ".join("│" + f"{_DIM} GELU+Drop {_R}".center(col_w + 6) + "│" for _ in range(tp_size)))
     print("  " + "  ".join("└" + "─" * (col_w - 2) + "┘" for _ in range(tp_size)))
 
-    print(f"             ↓  kein Kommunikations-Overhead (Column→Row direkt)")
+    print(f"             v  no comm (column->row directly)")
 
     print("  " + "  ".join("┌" + "─" * (col_w - 2) + "┐" for _ in range(tp_size)))
     rows2 = []
@@ -307,29 +294,28 @@ def print_mlp_split(cfg: GPTConfig, tp_size: int):
     print("  " + "  ".join(rows2))
     print("  " + "  ".join("└" + "─" * (col_w - 2) + "┘" for _ in range(tp_size)))
 
-    print(f"             ↓  {COMM_COLOR}AllReduce{_R}  → (B, T, {C}) + Bias vollständig")
+    print(f"             v  {COMM_COLOR}AllReduce{_R}  -> (B, T, {C}) + bias, full")
 
 
 def print_comm_summary(cfg: GPTConfig, tp_size: int):
-    allreduce_per_block = 2  # 1 Attention + 1 MLP
+    allreduce_per_block = 2  # 1 attention + 1 MLP
     allreduce_total     = cfg.n_layer * allreduce_per_block
-    tensor_size_bytes   = 0  # wird unten berechnet
 
-    # AllReduce überträgt den Aktivierungs-Tensor (B, T, C) * 2 Richtungen
-    # Für ein typisches B=32, T=128
+    # each all-reduce moves the (B, T, C) activation, both directions, at a
+    # typical B=32, T=128
     B, T = 32, cfg.context_len
     act_bytes = B * T * cfg.n_embd * 4  # float32
-    total_comm = allreduce_total * act_bytes * 2 * (tp_size - 1) / tp_size  # Ring-Formel
+    total_comm = allreduce_total * act_bytes * 2 * (tp_size - 1) / tp_size  # ring formula
 
-    print(f"\n{_B}Kommunikation pro Forward+Backward Pass{_R}")
+    print(f"\n{_B}Comm per forward+backward pass{_R}")
     print("─" * 60)
-    print(f"  AllReduce-Operationen: {allreduce_total}  ({cfg.n_layer} Blöcke × 2)")
-    print(f"  Tensor-Größe/AllReduce: {fmt_bytes(act_bytes)}  (B={B}, T={T}, C={cfg.n_embd})")
-    print(f"  Ring-Volumen (senden): {fmt_bytes(total_comm)}  ≈ 2·(N-1)/N · data")
+    print(f"  AllReduce ops    : {allreduce_total}  ({cfg.n_layer} blocks x 2)")
+    print(f"  Bytes/AllReduce  : {fmt_bytes(act_bytes)}  (B={B}, T={T}, C={cfg.n_embd})")
+    print(f"  Ring volume (send): {fmt_bytes(total_comm)}  ~ 2*(N-1)/N * data")
     if tp_size > 1:
         naive_vol = allreduce_total * act_bytes * 2 * (tp_size - 1)
-        print(f"  {_DIM}Naiv (Reduce→Rank0+Bcast): {fmt_bytes(naive_vol)}  "
-              f"({100*naive_vol/total_comm:.0f}% mehr){_R}")
+        print(f"  {_DIM}Naive (reduce->rank0+bcast): {fmt_bytes(naive_vol)}  "
+              f"({100*naive_vol/total_comm:.0f}% more){_R}")
 
 
 # ---------------------------------------------------------------------------
@@ -344,9 +330,9 @@ def parse_args():
     p.add_argument("--n_head",      type=int, default=8)
     p.add_argument("--n_layer",     type=int, default=4)
     p.add_argument("--tp_sizes",    type=str, default="1,2,4",
-                   help="Komma-getrennte Liste von tp_sizes, z.B. '1,2,4,8'")
+                   help="comma-separated tp_sizes, e.g. '1,2,4,8'")
     p.add_argument("--no_splits",   action="store_true",
-                   help="Nur Tabelle und Memory-Stats, keine Matrixsplit-Diagramme")
+                   help="table and memory stats only, no matrix-split diagrams")
     return p.parse_args()
 
 
@@ -377,7 +363,7 @@ def main():
 
     for tp in tp_sizes:
         if cfg.n_head % tp != 0:
-            print(f"  [skip tp_size={tp}: n_head={cfg.n_head} nicht teilbar]")
+            print(f"  [skip tp_size={tp}: n_head={cfg.n_head} not divisible]")
             continue
         visualize(cfg, tp_size=tp, show_splits=not args.no_splits)
         print()

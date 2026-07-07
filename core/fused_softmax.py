@@ -1,15 +1,9 @@
-"""
-Shared fused-softmax autograd wrapper — single source of truth.
+"""One softmax path for everyone.
 
-Both the baseline GPT (stage 1) and the tensor-parallel attention (stage 3)
-route their softmax through here, so they use exactly the same path:
-  - when the custom CUDA kernel is available, BOTH use it — which makes the
-    TP correctness test an apples-to-apples comparison (kernel vs kernel);
-  - when it is not (CPU build, incompatible host compiler, no GPU), BOTH fall
-    back to F.softmax identically.
-
-The kernel is JIT-built once on first import (see core/cuda_ext.py) and cached.
-Set DIST_TRAIN_EXT_VERBOSE=1 to see the build log.
+Both the stage-1 baseline and the stage-3 TP attention call this, so they
+either both hit the custom kernel or both fall back to F.softmax. That's what
+makes the TP correctness test kernel-vs-kernel instead of apples-vs-oranges.
+Kernel is JIT-built once on import (see core/cuda_ext.py).
 """
 
 from __future__ import annotations
@@ -24,7 +18,7 @@ _HAS_EXT = _ext is not None
 
 
 class _FusedSoftmaxFn(torch.autograd.Function):
-    """Autograd bridge to the custom CUDA softmax (forward + analytic backward)."""
+    """Autograd bridge to the CUDA kernel (fwd + analytic bwd)."""
 
     @staticmethod
     def forward(ctx, x: torch.Tensor) -> torch.Tensor:
@@ -39,11 +33,8 @@ class _FusedSoftmaxFn(torch.autograd.Function):
 
 
 def fused_softmax(x: torch.Tensor) -> torch.Tensor:
-    """Softmax over the last dimension via the custom CUDA kernel when possible.
-
-    Falls back to torch.nn.functional.softmax when the extension is unavailable
-    or the tensor is not float32-on-CUDA (the only case the kernel handles).
-    """
+    """Last-dim softmax via the CUDA kernel; falls back to F.softmax unless the
+    tensor is float32-on-CUDA (the only case the kernel handles)."""
     if _HAS_EXT and x.is_cuda and x.dtype == torch.float32:
         shape = x.shape
         return _FusedSoftmaxFn.apply(x.reshape(-1, shape[-1])).reshape(shape)
@@ -51,5 +42,5 @@ def fused_softmax(x: torch.Tensor) -> torch.Tensor:
 
 
 def has_ext() -> bool:
-    """True if the custom CUDA extension built and loaded successfully."""
+    """True if the CUDA extension actually loaded."""
     return _HAS_EXT

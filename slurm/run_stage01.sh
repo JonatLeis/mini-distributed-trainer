@@ -1,20 +1,15 @@
 #!/bin/bash
-# Stage 1 — Single GPU Baseline
+# Stage 1: single-GPU baseline
 #
-# Normal:
 #   sbatch slurm/run_stage01.sh
-#
-# Mit nsys:
 #   PROFILE_MODE=nsys sbatch slurm/run_stage01.sh
+#   PROFILE_MODE=ncu  sbatch slurm/run_stage01.sh   # fused_softmax vs F.softmax
 #
-# Mit ncu (detaillierte Kernel-Analyse unseres fused_softmax vs F.softmax):
-#   PROFILE_MODE=ncu  sbatch slurm/run_stage01.sh
-#
-# Was man in den Profilen sieht:
-#   nsys: Kernel-Timeline, wie lange forward/backward/optimizer dauern,
-#         ob Data-Loading ein Bottleneck ist (Lücken zwischen CUDA-Kerneln).
-#   ncu:  Roofline unseres fused_softmax — liegt er nahe an der
-#         Memory-Bandwidth-Grenze? Wie hoch ist die SM-Auslastung?
+# What the profiles show:
+#   nsys: kernel timeline, how long fwd/bwd/optimizer take, whether data loading
+#         is a bottleneck (gaps between CUDA kernels).
+#   ncu:  roofline of fused_softmax, is it near the memory-bandwidth limit? how
+#         high is SM utilization?
 
 #SBATCH --job-name=stage01_baseline
 #SBATCH --partition=rivulet

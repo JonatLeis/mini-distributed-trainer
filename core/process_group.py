@@ -1,16 +1,11 @@
-"""
-Process group management for tensor- and data-parallelism.
+"""TP/DP process groups. Same rank layout as Megatron-LM's default.
 
-Rank layout for world_size=8, tp_size=2, dp_size=4:
-
-    global ranks:   0  1  2  3  4  5  6  7
-    tp_rank:        0  1  0  1  0  1  0  1
-    dp_rank:        0  0  1  1  2  2  3  3
-
-    TP groups: [0,1]  [2,3]  [4,5]  [6,7]   (consecutive blocks of tp_size)
-    DP groups: [0,2,4,6]  [1,3,5,7]          (same tp_rank, stride tp_size)
-
-This layout is the same as Megatron-LM's default.
+world=8, tp=2, dp=4:
+    global rank:  0  1  2  3  4  5  6  7
+    tp_rank:      0  1  0  1  0  1  0  1
+    dp_rank:      0  0  1  1  2  2  3  3
+    TP groups: [0,1] [2,3] [4,5] [6,7]   (consecutive blocks of tp_size)
+    DP groups: [0,2,4,6] [1,3,5,7]       (same tp_rank, stride tp_size)
 """
 
 import torch.distributed as dist
@@ -21,11 +16,7 @@ _DP_GROUP: Optional[dist.ProcessGroup] = None
 
 
 def init_dist(backend: str = "nccl", tp_size: int = 1) -> tuple[int, int]:
-    """Initialize distributed training and build TP / DP process groups.
-
-    Returns:
-        (global_rank, world_size)
-    """
+    """Init distributed + build the TP/DP groups. Returns (rank, world_size)."""
     global _TP_GROUP, _DP_GROUP
 
     dist.init_process_group(backend=backend)
@@ -38,14 +29,14 @@ def init_dist(backend: str = "nccl", tp_size: int = 1) -> tuple[int, int]:
     )
     dp_size = world_size // tp_size
 
-    # Tensor-parallel groups: tp_size consecutive ranks
+    # TP groups: tp_size consecutive ranks
     for dp_rank in range(dp_size):
         ranks = list(range(dp_rank * tp_size, (dp_rank + 1) * tp_size))
         group = dist.new_group(ranks=ranks)
         if rank in ranks:
             _TP_GROUP = group
 
-    # Data-parallel groups: same tp_rank, stride tp_size
+    # DP groups: same tp_rank, stride tp_size
     for tp_rank in range(tp_size):
         ranks = list(range(tp_rank, world_size, tp_size))
         group = dist.new_group(ranks=ranks)
@@ -55,7 +46,7 @@ def init_dist(backend: str = "nccl", tp_size: int = 1) -> tuple[int, int]:
     return rank, world_size
 
 
-# --- Accessors ---
+# accessors
 
 def get_tp_group() -> Optional[dist.ProcessGroup]:
     return _TP_GROUP
@@ -84,5 +75,5 @@ def get_dp_world_size() -> int:
     return dist.get_world_size(group=_DP_GROUP)
 
 def is_main_process() -> bool:
-    """Only rank 0 logs and saves checkpoints."""
+    """rank 0 does the logging and checkpointing"""
     return dist.get_rank() == 0 if dist.is_initialized() else True

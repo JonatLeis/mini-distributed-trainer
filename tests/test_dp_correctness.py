@@ -1,27 +1,14 @@
-"""
-DP Correctness Test — verifies that manual gradient AllReduce (the technique
-used in stage_02_data_parallel) produces gradients identical to a single-GPU
-full-batch run.
+"""Checks that the manual gradient all-reduce from stage 2 gives exactly the
+same grads as a single-GPU full-batch run.
 
-Mathematical guarantee:
-    With F.cross_entropy(reduction='mean'), loss = Σ_tokens / N_tokens.
+The math: with cross_entropy(reduction='mean'), full-batch grad is
+dSum_all/dW/(2*B*T) and a per-rank grad is dSum_rank/dW/(B*T), so
+AllReduce(SUM)/world_size = (g0+g1)/2 = dSum_all/dW/(2*B*T) = the full-batch grad.
 
-    Full batch (2·B samples):  grad_full = dΣ_all / dW / (2·B·T)
-    Per-rank batch (B samples): grad_rank = dΣ_rank / dW / (B·T)
+So: build the same GPT everywhere, take reference grads on the full batch (same
+on every rank), then per-rank half-batch grads + all-reduce, and assert
+max|dp_grad - ref_grad| < 1e-5 per param.
 
-    AllReduce(SUM) / world_size:
-        = (grad_rank0 + grad_rank1) / 2
-        = (dΣ_rank0 + dΣ_rank1) / dW / (2·B·T)
-        = grad_full  ✓
-
-Strategy:
-  1. Create identical GPT on all ranks (broadcast weights from rank 0).
-  2. Compute REFERENCE gradients on each rank using the FULL batch.
-     (Same data, same model → same result on every rank.)
-  3. Clear grads, compute per-rank (half) batch gradients, AllReduce.
-  4. Assert max |dp_grad − ref_grad| < 1e-5 for every parameter.
-
-Run:
     torchrun --standalone --nproc_per_node=2 tests/test_dp_correctness.py
 """
 
@@ -56,14 +43,14 @@ def main():
     for p in model.parameters():
         dist.broadcast(p.data, src=0)
 
-    # Full batch — same data seen by all ranks (reproducible via fixed seed)
+    # full batch, same data on every rank via the fixed seed
     torch.manual_seed(123)
     x_full = torch.randint(0, cfg.vocab_size,
                            (world_size * B_per_rank, T), device=device)
     y_full = torch.randint(0, cfg.vocab_size,
                            (world_size * B_per_rank, T), device=device)
 
-    # ── Reference: full-batch gradients ──────────────────────────────────────
+    # reference: full-batch grads
     model.train()
     model.zero_grad()
     _, loss_ref = model(x_full, y_full)
@@ -75,7 +62,7 @@ def main():
         if p.grad is not None
     }
 
-    # ── DP run: per-rank half batch → AllReduce ───────────────────────────────
+    # DP run: per-rank half batch -> all-reduce
     model.zero_grad()
     x_local = x_full[rank * B_per_rank : (rank + 1) * B_per_rank]
     y_local = y_full[rank * B_per_rank : (rank + 1) * B_per_rank]
@@ -87,7 +74,7 @@ def main():
             dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
             p.grad.div_(world_size)
 
-    # ── Compare on every rank ────────────────────────────────────────────────
+    # compare on every rank
     passed   = True
     max_err  = 0.0
     fail_log = []

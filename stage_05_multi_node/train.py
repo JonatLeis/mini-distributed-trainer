@@ -1,30 +1,22 @@
-"""
-Stage 5 — Multi-Node Training.
+"""Stage 5: multi-node training.
 
-Was neu ist gegenüber Stage 4:
-  - LOCAL_RANK (GPU-Index auf dieser Node) ≠ globaler Rank
-  - NCCL kommuniziert über Netzwerk (InfiniBand / RoCE / TCP)
-  - Checkpointing das TP-Sharding korrekt behandelt
-  - Gradient Accumulation (wichtig wenn Batch nicht auf einzelne GPU passt)
+New vs stage 4: LOCAL_RANK (GPU index on this node) is not the global rank,
+NCCL talks over the network (InfiniBand / RoCE / TCP), checkpointing has to
+handle TP sharding, and gradient accumulation lets the batch outgrow one GPU.
 
-Rendezvous-Mechanismus (torchrun):
-  Node 0 startet als Master (master_addr:master_port).
-  Alle Ranks verbinden sich beim Start → Barrier → Training beginnt.
+torchrun rendezvous: node 0 is the master (master_addr:master_port), all ranks
+connect at startup, barrier, then training starts. NCCL auto-picks the
+transport: intra-node NVLink > NVSwitch > PCIe, inter-node IB (RDMA) > RoCE > TCP.
 
-NCCL Transport-Hierarchie (automatisch erkannt):
-  Intra-Node:  NVLink  →  NVSwitch  →  PCIe
-  Inter-Node:  InfiniBand (RDMA)  →  RoCE  →  TCP
+Key env vars (set in launch.sh):
+  NCCL_IB_DISABLE=0        enable InfiniBand (0 = on)
+  NCCL_SOCKET_IFNAME=eth0  interface for the TCP fallback
+  NCCL_DEBUG=WARN          log level (INFO to debug)
+  NCCL_NET_GDR_LEVEL=5     GPUDirect RDMA (GPU writes straight to the NIC)
+  OMP_NUM_THREADS=1        stops the CPU thread explosion
 
-Wichtige Umgebungsvariablen (in launch.sh gesetzt):
-  NCCL_IB_DISABLE=0          InfiniBand aktivieren (0 = aktiviert)
-  NCCL_SOCKET_IFNAME=eth0    Netzwerk-Interface für TCP-Fallback
-  NCCL_DEBUG=WARN            Logging-Level (INFO für Debugging)
-  NCCL_NET_GDR_LEVEL=5       GPU Direct RDMA (GPU schreibt direkt in NIC)
-  OMP_NUM_THREADS=1           verhindert CPU-Thread-Explosion
-
-Launch:
-  bash stage_05_multi_node/launch.sh <NODE_RANK>
-  sbatch stage_05_multi_node/slurm.sh
+    bash stage_05_multi_node/launch.sh <NODE_RANK>
+    sbatch stage_05_multi_node/slurm.sh
 """
 
 import argparse
@@ -50,26 +42,21 @@ from stage_04_tp_dp.train           import print_process_layout
 from tools.profiler                 import ProfilingContext, add_profiling_args
 
 
-# ---------------------------------------------------------------------------
-# DP-Gradient-Synchronisation — zwei Pfade, je nach Gradient Accumulation
+# DP gradient sync, two paths depending on gradient accumulation.
 #
-# Ohne Accumulation (grad_accum == 1):
-#   Per-Parameter-Hooks überlappen den DP-AllReduce mit dem Backward-Pass —
-#   jeder Gradient wird synchronisiert sobald er fertig berechnet ist.
+# grad_accum == 1: per-param hooks overlap the DP all-reduce with backward,
+#   each grad syncs the moment it's ready.
 #
-# Mit Accumulation (grad_accum > 1):
-#   Hooks sind hier FALSCH: register_hook feuert pro backward()-Aufruf mit dem
-#   Gradienten DIESES Micro-Batches, nicht mit dem akkumulierten .grad. Ein Hook
-#   würde also nur den LETZTEN Micro-Batch über die DP-Gruppe mitteln und die
-#   vorher lokal akkumulierten k-1 Gradienten un-synchronisiert lassen:
-#       Endgradient = Σ_{i<k-1} g_local^i + mean_DP(g^{k-1})   ← falsch
-#   Korrekt ist mean_DP(Σ_i g^i). Deshalb: Hooks aus, nach der Accumulation-
-#   Schleife den vollständig akkumulierten .grad EINMAL explizit reduzieren
-#   (reduce_grads_over_dp). Kein Overlap, dafür mathematisch korrekt.
-# ---------------------------------------------------------------------------
+# grad_accum > 1: hooks are WRONG here. register_hook fires per backward() with
+#   *this* micro-batch's grad, not the accumulated .grad, so it would only
+#   average the last micro-batch over DP and leave the earlier k-1 unsynced:
+#       final = sum_{i<k-1} g_local^i + mean_DP(g^{k-1})   (wrong)
+#   Correct is mean_DP(sum_i g^i). So: hooks off, and reduce the fully
+#   accumulated .grad once after the loop (reduce_grads_over_dp). No overlap,
+#   but correct.
 
 def register_dp_grad_hooks(model) -> list:
-    """DP-AllReduce-Hooks mit Backward-Overlap. NUR korrekt für grad_accum == 1."""
+    """DP all-reduce hooks with backward overlap. Only correct for grad_accum == 1."""
     dp_size = get_dp_world_size()
     hooks   = []
 
@@ -78,8 +65,8 @@ def register_dp_grad_hooks(model) -> list:
 
     def make_hook(p):
         def hook(grad):
-            # NVTX-gewrappt ("comm/dp_allreduce") — trennt inter-Node-DP-Sync
-            # im Profil klar vom intra-Node-TP-Sync.
+            # NVTX-wrapped ("comm/dp_allreduce"), keeps inter-node DP sync
+            # separate from intra-node TP sync in the profile
             dp_all_reduce(grad)
             grad.div_(dp_size)
             return grad
@@ -93,11 +80,9 @@ def register_dp_grad_hooks(model) -> list:
 
 
 def reduce_grads_over_dp(model) -> None:
-    """Reduziert den (vollständig akkumulierten) .grad einmal über die DP-Gruppe.
-
-    Korrekter Sync-Pfad bei grad_accum > 1: nach der Accumulation-Schleife
-    aufgerufen, mittelt er Σ_i g^i über alle DP-Replikas.
-    """
+    """Reduce the fully accumulated .grad once over the DP group. This is the
+    correct sync path for grad_accum > 1: called after the loop, it averages
+    sum_i g^i across the DP replicas."""
     dp_size = get_dp_world_size()
     if dp_size <= 1:
         return
@@ -107,23 +92,11 @@ def reduce_grads_over_dp(model) -> None:
             p.grad.div_(dp_size)
 
 
-# ---------------------------------------------------------------------------
-# Checkpointing
-#
-# TP-Sharding-Problem:
-#   Jeder Rank hält nur seinen Gewichts-Slice. Ein "nur Rank 0 speichert"
-#   würde die TP-Parameter unvollständig sichern.
-#
-# Lösung: Jeder Rank speichert seinen eigenen Checkpoint.
-#   ckpt_rank0000.pt → Rank 0 (Slice 0 von q/k/v_proj, fc1, ...)
-#   ckpt_rank0001.pt → Rank 1 (Slice 1 von q/k/v_proj, fc1, ...)
-#
-# Laden: Jeder Rank lädt seinen eigenen Checkpoint → korrekte Slices.
-#
-# Für ein "merged" Checkpoint (eine Datei, volle Gewichte) müsste man
-# AllGather auf alle TP-Parameter laufen lassen — hier nicht implementiert,
-# aber das Konzept ist klar.
-# ---------------------------------------------------------------------------
+# Checkpointing. Each rank only holds its weight slice, so "rank 0 saves
+# everything" would drop the TP params. Instead every rank saves its own file
+# (ckpt_rank0000.pt, ckpt_rank0001.pt, ...) and loads its own back, slices
+# intact. A merged single-file checkpoint would need an all-gather over the TP
+# params; not implemented, but the idea is obvious.
 
 def save_checkpoint(model, optimizer, step: int, args, rank: int):
     os.makedirs(args.ckpt_dir, exist_ok=True)
@@ -152,13 +125,9 @@ def load_checkpoint(model, optimizer, rank: int, ckpt_dir: str,
     model.load_state_dict(ckpt["model_state"])
     optimizer.load_state_dict(ckpt["optimizer_state"])
     if rank == 0:
-        print(f"  [ckpt] geladen: step {ckpt['step']}")
+        print(f"  [ckpt] loaded: step {ckpt['step']}")
     return int(ckpt["step"])
 
-
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
 
 def parse_args():
     p = argparse.ArgumentParser()
@@ -168,9 +137,9 @@ def parse_args():
     p.add_argument("--n_layer",       type=int,   default=4)
     p.add_argument("--context_len",   type=int,   default=128)
     p.add_argument("--batch_size",    type=int,   default=16,
-                   help="Batch-Größe pro GPU.")
+                   help="batch size per GPU.")
     p.add_argument("--grad_accum",    type=int,   default=1,
-                   help="Gradient-Akkumulations-Schritte.")
+                   help="gradient accumulation steps.")
     p.add_argument("--lr",            type=float, default=3e-4)
     p.add_argument("--max_iters",     type=int,   default=2_000)
     p.add_argument("--eval_interval", type=int,   default=200)
@@ -185,8 +154,8 @@ def parse_args():
 def main():
     args = parse_args()
 
-    # LOCAL_RANK = GPU-Index auf dieser Node (gesetzt von torchrun)
-    # Globaler Rank = 0..world_size-1, eindeutig über alle Nodes
+    # LOCAL_RANK = GPU index on this node (torchrun sets it); global rank
+    # 0..world_size-1 is unique across all nodes
     local_rank       = int(os.environ.get("LOCAL_RANK", 0))
     rank, world_size = init_dist(backend="nccl", tp_size=args.tp_size)
     torch.cuda.set_device(local_rank)
@@ -205,7 +174,7 @@ def main():
         print(f"Nodes         : {n_nodes}  ({gpus_per_node} GPUs/Node)")
         print(f"Grad Accum    : {args.grad_accum}")
         eff = args.batch_size * dp_size * args.grad_accum
-        print(f"Eff. Batch    : {args.batch_size} × {dp_size} DP × {args.grad_accum} accum = {eff}")
+        print(f"Eff. Batch    : {args.batch_size} x {dp_size} DP x {args.grad_accum} accum = {eff}")
         print()
 
     torch.manual_seed(args.seed)
@@ -219,7 +188,7 @@ def main():
     model     = ParallelGPT(cfg).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95))
 
-    # Replizierte Parameter von Rank 0 broadcasten
+    # broadcast the replicated params from rank 0
     tp_keywords = ("q_proj", "k_proj", "v_proj", "out_proj", "fc1", "fc2")
     for name, param in model.named_parameters():
         if not any(kw in name for kw in tp_keywords):
@@ -233,8 +202,8 @@ def main():
         dist.broadcast(t, src=0)
         start_step = int(t.item())
 
-    # Overlap-Hooks nur ohne Accumulation; mit grad_accum>1 synchronisieren wir
-    # explizit nach der Schleife (siehe Funktions-Docstrings oben).
+    # overlap hooks only without accumulation; with grad_accum>1 we sync
+    # explicitly after the loop (see docstrings above)
     use_grad_hooks = (args.grad_accum == 1 and dp_size > 1)
     hooks          = register_dp_grad_hooks(model) if use_grad_hooks else []
     model.train()
@@ -255,8 +224,8 @@ def main():
                     (loss / args.grad_accum).backward()
                 total_loss += loss.item() / args.grad_accum
 
-            # Bei Accumulation: expliziter DP-Sync des akkumulierten Gradienten.
-            # (Ohne Accumulation hat der Hook das bereits während backward erledigt.)
+            # with accumulation: explicit DP sync of the accumulated grad.
+            # (without it, the hook already did this during backward.)
             if not use_grad_hooks and dp_size > 1:
                 with prof.rng("comm/dp_grad_sync"):
                     reduce_grads_over_dp(model)

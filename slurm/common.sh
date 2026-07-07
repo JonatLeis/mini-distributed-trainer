@@ -1,24 +1,22 @@
 #!/bin/bash
-# Gemeinsame Umgebung für alle SLURM-Jobs.
-# Wird per `source slurm/common.sh` in jedem Job-Script eingebunden.
+# Shared environment for all SLURM jobs. `source slurm/common.sh` in each job
+# script.
 #
-# Cluster-spezifische Variablen mit Defaults — überschreiben via sbatch --export:
+# Cluster-specific vars have defaults, override via sbatch --export:
 #   sbatch --export=ALL,CUDA_MODULE=cuda/12.4 slurm/run_stage01.sh
 
-# ── CUDA-Pfade (Spack, kein Modul-System auf diesem Cluster) ────
-# CUDA 12.1.1 aus Spack — passend zum installierten PyTorch cu121-Wheel.
-# Zur Laufzeit (Training) brauchen wir nur die .so-Bibliotheken, kein nvcc.
-# Aber bin/ wird gebraucht damit nsys/ncu/nvcc fürs Profiling auffindbar sind.
+# CUDA paths (Spack, no module system on this cluster). CUDA 12.1.1 to match the
+# installed PyTorch cu121 wheel. At runtime we only need the .so libs, not nvcc,
+# but bin/ has to be on PATH so nsys/ncu/nvcc are findable for profiling.
 _CUDA_SPACK="/opt/csg/spack/opt/spack/linux-debian13-x86_64/none-none/cuda-12.1.1-beg6qe6p7pavx42tum5gcukp2hx52hl6"
 export LD_LIBRARY_PATH="${_CUDA_SPACK}/lib64:${LD_LIBRARY_PATH:-}"
 export PATH="${_CUDA_SPACK}/bin:${PATH}"
 
-# ── Host-Compiler für nvcc (CUDA-Extension-JIT) ──────────────────
-# CUDA 12.1s nvcc-Frontend kann die Header von Debian 13s Default-g++-14 nicht
-# parsen (C++23-bf16-Literale, glibc _Float32-Typen). Es braucht g++ <= 12.
-# Debian liefert nur gcc-12 (C-Compiler), kein g++-12 — aber Spack hat ein
-# vollständiges gcc-12. Ohne diesen Override scheitert der fused_softmax-Build.
-# Manuell überschreibbar: CUDA_HOST_CXX=/pfad/g++ source slurm/common.sh
+# Host compiler for nvcc (the extension JIT). CUDA 12.1's nvcc frontend can't
+# parse Debian 13's default g++-14 headers (C++23 bf16 literals, glibc _Float32
+# types), it wants g++ <= 12. Debian ships gcc-12 but no g++-12; Spack has a full
+# gcc-12. Without this override the fused_softmax build fails.
+# Override with: CUDA_HOST_CXX=/path/g++ source slurm/common.sh
 if [ -z "${CUDA_HOST_CXX:-}" ]; then
     for _gxx in \
         /opt/csg/spack/opt/spack/linux-debian13-x86_64/*/gcc-12.*/bin/g++ \
@@ -35,58 +33,55 @@ VENV_DIR="${VENV_DIR:-$(pwd)/.venv}"
 if [ -f "$VENV_DIR/bin/activate" ]; then
     source "$VENV_DIR/bin/activate"
 else
-    echo "[common.sh] WARNUNG: $VENV_DIR nicht gefunden."
-    echo "            Einmalig ausführen: bash setup_cluster.sh"
+    echo "[common.sh] WARNING: $VENV_DIR not found."
+    echo "            Run once: bash setup_cluster.sh"
     exit 1
 fi
 
-# ── NCCL-Tuning ──────────────────────────────────────────────────
-# Cluster-spezifische NCCL-Fixes (VMware-Virtualisierung auf rivulet):
+# NCCL tuning. Cluster-specific fixes for the VMware virtualization on rivulet:
 #
-# 1. PCIe P2P deaktivieren: `can_device_access_peer` gibt True zurück,
-#    aber in VMware funktioniert der P2P-Datentransfer physisch nicht —
-#    NCCL hängt beim Kommunikator-Aufbau für Ranks 2+3 (getestet und bestätigt).
-#    NCCL fällt auf Host-Shared-Memory zurück, was korrekt funktioniert.
+# 1. disable PCIe P2P: can_device_access_peer returns true, but the P2P transfer
+#    physically doesn't work under VMware, so NCCL hangs building the
+#    communicator for ranks 2+3 (tested and confirmed). It falls back to host
+#    shared memory, which works.
 export NCCL_P2P_DISABLE="${NCCL_P2P_DISABLE:-1}"
 
-# 2. IB-RDMA deaktivieren: libvmw_pvrdma-Treiber fehlt, verursacht Timeouts.
+# 2. disable IB RDMA: the libvmw_pvrdma driver is missing and causes timeouts.
 export NCCL_IB_DISABLE="${NCCL_IB_DISABLE:-1}"
 
-# 3. TCP-Interface explizit auf eno1 setzen (Ethernet, 147.142.43.x).
-#    Für Stage 5 (Multi-Node): ggf. auf ibp194s0 (IPoIB, 10.20.0.x) wechseln.
+# 3. pin the TCP interface to eno1 (ethernet, 147.142.43.x). For stage 5
+#    (multi-node) you may need to switch to ibp194s0 (IPoIB, 10.20.0.x).
 export NCCL_SOCKET_IFNAME="${NCCL_SOCKET_IFNAME:-eno1}"
 
-# WARN für Produktion, INFO zum Debuggen von Verbindungsproblemen
+# WARN for normal runs, INFO to debug connection problems
 export NCCL_DEBUG="${NCCL_DEBUG:-WARN}"
 
-# Fehler in eigenem Thread abfangen (neue Variable seit PyTorch 2.x)
+# catch errors on their own thread (renamed var since PyTorch 2.x)
 export TORCH_NCCL_ASYNC_ERROR_HANDLING=1
-# Verhindert Memory-Fragmentierung bei langen Trainings
+# avoids memory fragmentation on long runs
 export TORCH_NCCL_AVOID_RECORD_STREAMS=1
 
-# ── CPU-Kontrolle ────────────────────────────────────────────────
+# CPU control
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 export MKL_NUM_THREADS="${MKL_NUM_THREADS:-1}"
 
-# ── Profiling-Defaults ───────────────────────────────────────────
-# Werden in den Job-Scripts überschrieben wenn PROFILE_MODE gesetzt ist
+# profiling defaults, overridden by the job scripts when PROFILE_MODE is set
 PROFILE_MODE="${PROFILE_MODE:-none}"   # none | nsys | ncu
 PROFILE_WARMUP="${PROFILE_WARMUP:-5}"
 PROFILE_STEPS="${PROFILE_STEPS:-5}"
-PROFILE_RANK="${PROFILE_RANK:-0}"     # welcher Rank bei ncu profiliert wird
+PROFILE_RANK="${PROFILE_RANK:-0}"     # which rank ncu profiles
 
-# Ausgabe-Verzeichnis für Profile
+# where profiles land
 PROFILE_DIR="${PROFILE_DIR:-profiles/${SLURM_JOB_ID:-local}}"
 mkdir -p "$PROFILE_DIR"
 
-# ── Hilfsfunktion: torchrun-Prefix bauen ─────────────────────────
-# Gibt den Launch-Command zurück: "" | "nsys profile ..." | "ncu ..."
-# Verwendung: CMD=$(build_launch_prefix); $CMD torchrun ...
+# builds the torchrun prefix: "" | "nsys profile ..." | "ncu ..."
+# usage: CMD=$(build_launch_prefix); $CMD torchrun ...
 build_launch_prefix() {
-    # Volle Pfade zu nsys/ncu — robust gegen PATH-Änderungen in SLURM-Subshells.
-    # Default: neuerer nsys aus nvhpc-25.11 (nsys 13.0). Die ältere Version aus
-    # cuda-12.1.1 (nsys 2023.1.2) hat einen anderen Flag-Satz.
-    # Override via env: NSYS_BIN=/pfad PROFILE_MODE=nsys sbatch ...
+    # full paths to nsys/ncu, robust against PATH changes in SLURM subshells.
+    # default is the newer nsys from nvhpc-25.11 (nsys 13.0); the older one from
+    # cuda-12.1.1 (nsys 2023.1.2) has a different flag set.
+    # override via env: NSYS_BIN=/path PROFILE_MODE=nsys sbatch ...
     local _NSYS_NVHPC="/opt/csg/spack/opt/spack/linux-debian13-x86_64/none-none/nvhpc-25.11-52yjswzgowergs5zktuskguoiqpczpmp/Linux_x86_64/25.11/profilers/13.0/Nsight_Systems/target-linux-x64/nsys"
     local _NCU_NVHPC="/opt/csg/spack/opt/spack/linux-debian13-x86_64/none-none/nvhpc-25.11-52yjswzgowergs5zktuskguoiqpczpmp/Linux_x86_64/25.11/profilers/13.0/Nsight_Compute/ncu"
     local NSYS_BIN="${NSYS_BIN:-$_NSYS_NVHPC}"
@@ -94,25 +89,25 @@ build_launch_prefix() {
 
     case "$PROFILE_MODE" in
     nsys)
-        # Hard-Fail mit klarer Meldung statt stiller Fallback.
+        # hard-fail with a clear message instead of a silent fallback
         if [ ! -x "$NSYS_BIN" ]; then
-            >&2 echo "[common.sh] ERROR: nsys nicht ausführbar unter '$NSYS_BIN'"
-            >&2 echo "            Setze NSYS_BIN auf eine andere Binary, z.B.:"
+            >&2 echo "[common.sh] ERROR: nsys not executable at '$NSYS_BIN'"
+            >&2 echo "            Point NSYS_BIN at another binary, e.g.:"
             >&2 echo "            NSYS_BIN=${_CUDA_SPACK}/bin/nsys PROFILE_MODE=nsys sbatch ..."
             exit 1
         fi
-        # Debug: welche Version benutzen wir tatsächlich?
-        >&2 echo "[common.sh] nsys-Binary : $NSYS_BIN"
+        # debug: which version are we actually using?
+        >&2 echo "[common.sh] nsys binary : $NSYS_BIN"
         >&2 "$NSYS_BIN" --version 2>&1 | head -n1 | sed 's/^/[common.sh]   /' >&2
 
-        # --capture-range=cudaProfilerApi: nur den Bereich zwischen
-        #   cudaProfilerStart() und cudaProfilerStop() aufzeichnen.
-        # Child-Prozesse (torchrun-Worker) werden bei allen nsys-Versionen
-        # standardmäßig mitprofiliert — kein --target-processes nötig.
-        # %q{SLURM_NODEID}: bei srun-Verwendung pro Node eigene Datei.
-        # --trace=cuda,nvtx,osrt — NCCL-Calls werden über cuda+nvtx erfasst.
-        #   (Seit nsys 2024+ ist 'nccl' kein eigener Trace-Wert mehr; NCCL
-        #    emittiert eigene NVTX-Ranges die hier automatisch mitkommen.)
+        # --capture-range=cudaProfilerApi records only between
+        #   cudaProfilerStart() and cudaProfilerStop().
+        # child processes (torchrun workers) are profiled by default on every
+        # nsys version, no --target-processes needed.
+        # %q{SLURM_NODEID}: one file per node when run under srun.
+        # --trace=cuda,nvtx,osrt catches NCCL calls via cuda+nvtx (since nsys
+        #   2024+ 'nccl' isn't its own trace value; NCCL emits its own NVTX
+        #   ranges that come along here automatically).
         echo "$NSYS_BIN profile \
             --trace=cuda,nvtx,osrt \
             --capture-range=cudaProfilerApi \
@@ -122,12 +117,12 @@ build_launch_prefix() {
         ;;
     ncu)
         if [ ! -x "$NCU_BIN" ]; then
-            >&2 echo "[common.sh] ERROR: ncu nicht ausführbar unter '$NCU_BIN'"
+            >&2 echo "[common.sh] ERROR: ncu not executable at '$NCU_BIN'"
             exit 1
         fi
-        >&2 echo "[common.sh] ncu-Binary  : $NCU_BIN"
-        # ncu replayed jeden Kernel mehrfach (sehr langsam!).
-        # --set full: alle Metriken (langsamer als --set default).
+        >&2 echo "[common.sh] ncu binary  : $NCU_BIN"
+        # ncu replays each kernel several times (very slow!).
+        # --set full: all metrics (slower than --set default).
         echo "$NCU_BIN \
             --set full \
             --capture-range=cudaProfilerApi \

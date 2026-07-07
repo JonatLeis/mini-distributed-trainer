@@ -1,20 +1,15 @@
 #!/bin/bash
-# Stage 4 — Tensor Parallelism + Data Parallelism
+# Stage 4: tensor parallelism + data parallelism
 #
-# 4 GPUs (tp=2, dp=2):
-#   sbatch slurm/run_stage04.sh
-#
-# 8 GPUs (tp=2, dp=4):
-#   sbatch --gres=gpu:8 slurm/run_stage04.sh
-#
-# Mit nsys:
+#   sbatch slurm/run_stage04.sh                                       # 4 GPUs, tp=2 dp=2
+#   sbatch --gres=gpu:8 slurm/run_stage04.sh                          # 8 GPUs, tp=2 dp=4
 #   PROFILE_MODE=nsys TP_SIZE=2 sbatch --gres=gpu:8 slurm/run_stage04.sh
 #
-# Was man in den Profilen sieht:
-#   nsys: zwei verschiedene AllReduce-Farben (wenn NVTX korrekt annotiert):
-#         "comm/tp_allreduce"  →  klein (Aktivierungen, innerhalb Node)
-#         "comm/dp_allreduce"  →  größer (Gradienten, über mehr Ranks)
-#         Timing-Verhältnis zeigt welche Parallelisierungsart dominiert.
+# What the profiles show:
+#   nsys: two different all-reduce colors (with NVTX annotation):
+#         "comm/tp_allreduce"  ->  small (activations, within a node)
+#         "comm/dp_allreduce"  ->  bigger (gradients, over more ranks)
+#         the timing ratio tells you which kind of parallelism dominates.
 
 #SBATCH --job-name=stage04_tp_dp
 #SBATCH --partition=rivulet

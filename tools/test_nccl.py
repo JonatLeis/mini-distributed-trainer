@@ -1,11 +1,9 @@
-"""
-Minimaler NCCL-Konnektivitätstest. Scheitert schnell (30s Timeout).
+"""Minimal NCCL connectivity check. Fails fast (30s timeout).
 
-Verwendung (auf dem Cluster, interaktiv oder via srun):
     NCCL_DEBUG=INFO NCCL_IB_DISABLE=1 NCCL_SOCKET_IFNAME=eno1 \
       torchrun --standalone --nproc_per_node=4 tools/test_nccl.py
 
-Mit P2P deaktiviert (wenn normaler Lauf hängt):
+P2P off (when a normal run hangs):
     NCCL_DEBUG=INFO NCCL_IB_DISABLE=1 NCCL_P2P_DISABLE=1 NCCL_SOCKET_IFNAME=eno1 \
       torchrun --standalone --nproc_per_node=4 tools/test_nccl.py
 """
@@ -38,7 +36,7 @@ def main():
 
     dist.barrier()
     if rank == 0:
-        print(f"\nAlle {world_size} Ranks erfolgreich. NCCL funktioniert.\n", flush=True)
+        print(f"\nAll {world_size} ranks passed. NCCL works.\n", flush=True)
 
     dist.destroy_process_group()
 

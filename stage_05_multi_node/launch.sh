@@ -1,46 +1,45 @@
 #!/bin/bash
-# Startet Multi-Node Training via torchrun.
+# Launch multi-node training via torchrun.
 #
-# Auf jeder Node einzeln ausführen:
+# Run on each node separately:
 #   NODE 0:  bash stage_05_multi_node/launch.sh 0
 #   NODE 1:  bash stage_05_multi_node/launch.sh 1
 #
-# Oder in einem SSH-Loop von Node 0:
+# Or in an SSH loop from node 0:
 #   for i in 0 1; do
 #     ssh node$i "cd /path/to/repo && bash stage_05_multi_node/launch.sh $i" &
 #   done; wait
 
 set -euo pipefail
 
-# ── Konfiguration ──────────────────────────────────────────────
-NODE_RANK="${1:-0}"          # Wird als erstes Argument übergeben
-NNODES="${NNODES:-2}"        # Anzahl Nodes
-NPROC_PER_NODE="${NPROC_PER_NODE:-8}"   # GPUs pro Node
-MASTER_ADDR="${MASTER_ADDR:-"10.0.0.1"}"  # IP/Hostname von Node 0
+# config
+NODE_RANK="${1:-0}"          # passed as the first arg
+NNODES="${NNODES:-2}"        # number of nodes
+NPROC_PER_NODE="${NPROC_PER_NODE:-8}"   # GPUs per node
+MASTER_ADDR="${MASTER_ADDR:-"10.0.0.1"}"  # IP/hostname of node 0
 MASTER_PORT="${MASTER_PORT:-29500}"
 
-# TP- und Modell-Konfiguration
-TP_SIZE="${TP_SIZE:-2}"     # muss NPROC_PER_NODE teilen
+# TP and model config
+TP_SIZE="${TP_SIZE:-2}"     # must divide NPROC_PER_NODE
 N_EMBD="${N_EMBD:-1024}"
 N_HEAD="${N_HEAD:-16}"
 N_LAYER="${N_LAYER:-24}"
 BATCH="${BATCH:-8}"
 GRAD_ACCUM="${GRAD_ACCUM:-4}"
 
-# ── NCCL-Tuning ────────────────────────────────────────────────
-# NVLink für intra-node, InfiniBand für inter-node
-export NCCL_IB_DISABLE=0          # InfiniBand aktivieren (0 = aktiviert)
-export NCCL_NET_GDR_LEVEL=5       # GPU Direct RDMA: GPU schreibt direkt in NIC
-export NCCL_SOCKET_IFNAME=eth0    # TCP-Fallback Interface (ggf. auf ib0 ändern)
-export NCCL_DEBUG=WARN            # WARN | INFO (INFO für Debugging)
-export NCCL_ASYNC_ERROR_HANDLING=1  # Fehler in eigenem Thread abfangen
+# NCCL tuning: NVLink intra-node, InfiniBand inter-node
+export NCCL_IB_DISABLE=0          # enable InfiniBand (0 = on)
+export NCCL_NET_GDR_LEVEL=5       # GPUDirect RDMA: GPU writes straight to the NIC
+export NCCL_SOCKET_IFNAME=eth0    # TCP fallback interface (switch to ib0 if needed)
+export NCCL_DEBUG=WARN            # WARN | INFO (INFO to debug)
+export NCCL_ASYNC_ERROR_HANDLING=1  # catch errors on their own thread
 
-# CPU-Thread-Kontrolle
+# CPU thread control
 export OMP_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 
-# PyTorch-Optimierungen
-export TORCH_NCCL_AVOID_RECORD_STREAMS=1  # reduziert CUDA Memory-Fragmentierung
+# PyTorch tweaks
+export TORCH_NCCL_AVOID_RECORD_STREAMS=1  # less CUDA memory fragmentation
 
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 echo "  Multi-Node Launch"

@@ -1,15 +1,9 @@
-"""
-Benchmark: fused_softmax (custom CUDA kernel) vs. torch.nn.functional.softmax
+"""fused_softmax (custom kernel) vs F.softmax: forward-pass bandwidth (GB/s)
+across typical attention sizes. Fusing the 3 HBM passes into 1 + shared memory
+should show up as higher effective bandwidth. Prints a README-ready table.
 
-Measures bandwidth (GB/s) for the forward pass across typical attention sizes.
-The fused kernel reduces 3 HBM passes (max, exp+sum, normalize) to 1 pass +
-shared memory, which should show up as higher effective bandwidth.
-
-Run on a GPU node:
     python tools/bench_softmax.py
-    python tools/bench_softmax.py --no-fused   # skip custom kernel (no extension)
-
-Output: a table ready to paste into the README.
+    python tools/bench_softmax.py --no-fused   # skip the custom kernel
 """
 
 import argparse
@@ -54,15 +48,10 @@ def benchmark_fn(fn, x: torch.Tensor, warmup: int = 50, iters: int = 200) -> flo
 
 
 def bandwidth_gb_s(n_rows: int, n_cols: int, latency_ms: float) -> float:
-    """
-    Effective HBM bandwidth consumed by softmax forward.
-    Read: n_rows * n_cols float32  (input)
-    Write: n_rows * n_cols float32 (output)
-    The fused kernel's shared-memory fast path achieves a true 1 read + 1 write per
-    row; a multi-pass softmax touches HBM several more times. We report bandwidth
-    under the 1R+1W model (the ideal), so the number shows how close each kernel
-    gets to that ideal relative to HBM peak.
-    """
+    """Effective HBM bandwidth for softmax forward under the ideal 1-read +
+    1-write model. The fused fast path actually hits 1R+1W per row; a multi-pass
+    softmax touches HBM more. Reporting against the ideal shows how close each
+    kernel gets to HBM peak."""
     bytes_rw = 2 * n_rows * n_cols * 4   # float32 = 4 bytes
     return bytes_rw / (latency_ms * 1e-3) / 1e9
 
@@ -100,7 +89,7 @@ def main():
 
     fused_fn = None if args.no_fused else _load_fused()
     if fused_fn is None:
-        print("fused_softmax not available — comparing F.softmax only.\n")
+        print("fused_softmax not available, comparing F.softmax only.\n")
         has_fused = False
     else:
         print("fused_softmax loaded OK.\n")

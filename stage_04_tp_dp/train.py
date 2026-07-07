@@ -1,36 +1,23 @@
-"""
-Stage 4 — Tensor Parallelism + Data Parallelism kombiniert.
+"""Stage 4: TP and DP together (Megatron-LM layout).
 
-Prozessgruppen-Layout (Megatron-LM):
-
-  Beispiel: world_size=8, tp_size=2, dp_size=4
+  world=8, tp=2, dp=4:
 
               tp_rank=0     tp_rank=1
-  dp_rank=0 [ GPU  0   ] [ GPU  1   ]  ← TP-Gruppe [0,1]
-  dp_rank=1 [ GPU  2   ] [ GPU  3   ]  ← TP-Gruppe [2,3]
-  dp_rank=2 [ GPU  4   ] [ GPU  5   ]  ← TP-Gruppe [4,5]
-  dp_rank=3 [ GPU  6   ] [ GPU  7   ]  ← TP-Gruppe [6,7]
-                ↕             ↕
-           DP-Gruppe      DP-Gruppe
-           [0,2,4,6]      [1,3,5,7]
+  dp_rank=0 [ GPU  0   ] [ GPU  1   ]  <- TP group [0,1]
+  dp_rank=1 [ GPU  2   ] [ GPU  3   ]  <- TP group [2,3]
+  dp_rank=2 [ GPU  4   ] [ GPU  5   ]  <- TP group [4,5]
+  dp_rank=3 [ GPU  6   ] [ GPU  7   ]  <- TP group [6,7]
+             DP group       DP group
+             [0,2,4,6]      [1,3,5,7]
 
-TP-Kommunikation: AllReduce innerhalb der Zeilen (gleicher Batch → Modell-Split).
-DP-Kommunikation: AllReduce innerhalb der Spalten (gleicher Modell-Slice → Gradient-Sync).
+TP all-reduces run along the rows (same batch, model split); DP all-reduces run
+down the columns (same model slice, gradient sync). Vs stage 3: each DP group
+gets a different minibatch, grads are all-reduced over the DP group after
+backward, effective batch = batch_size * dp_size.
 
-Was anders ist als Stage 3:
-  - Jede DP-Gruppe bekommt einen anderen Minibatch.
-  - Nach backward(): Gradienten über DP-Gruppe allreducen.
-  - Effektiver Batch = batch_size × dp_size.
-
-Launch:
-  8 GPUs, tp=2, dp=4:
-    torchrun --standalone --nproc_per_node=8 stage_04_tp_dp/train.py --tp_size 2
-
-  4 GPUs, tp=2, dp=2:
-    torchrun --standalone --nproc_per_node=4 stage_04_tp_dp/train.py --tp_size 2
-
-  4 GPUs, tp=4, dp=1 (= reines TP wie Stage 3):
-    torchrun --standalone --nproc_per_node=4 stage_04_tp_dp/train.py --tp_size 4
+    torchrun --standalone --nproc_per_node=8 stage_04_tp_dp/train.py --tp_size 2  # tp=2 dp=4
+    torchrun --standalone --nproc_per_node=4 stage_04_tp_dp/train.py --tp_size 2  # tp=2 dp=2
+    torchrun --standalone --nproc_per_node=4 stage_04_tp_dp/train.py --tp_size 4  # pure TP
 """
 
 import argparse
@@ -55,10 +42,7 @@ from stage_03_tensor_parallel.model  import ParallelGPT, GPTConfig
 from tools.profiler                  import ProfilingContext, add_profiling_args
 
 
-# ---------------------------------------------------------------------------
-# Prozessgruppen-Layout visualisieren
-# ---------------------------------------------------------------------------
-
+# pretty-print the process group layout
 def print_process_layout(world_size: int, tp_size: int):
     dp_size = world_size // tp_size
     w = 14 * tp_size + 2
@@ -73,43 +57,36 @@ def print_process_layout(world_size: int, tp_size: int):
     for dp_r in range(dp_size):
         tp_ranks = [dp_r * tp_size + tp_r for tp_r in range(tp_size)]
         cells    = "  ".join(f"[ GPU {r:2d}    ]" for r in tp_ranks)
-        suffix   = f"  ← TP-Gruppe {tp_ranks}"
+        suffix   = f"  <- TP group {tp_ranks}"
         print(f"  dp_rank={dp_r}   {cells}{suffix}")
 
     print()
     for tp_r in range(tp_size):
         dp_ranks = list(range(tp_r, world_size, tp_size))
-        print(f"  tp_rank={tp_r}: DP-Gruppe = {dp_ranks}")
+        print(f"  tp_rank={tp_r}: DP group = {dp_ranks}")
 
     print("─" * w)
     print()
 
 
-# ---------------------------------------------------------------------------
-# Gradient-Sync über DP-Gruppe
-#
-# Warum manuell statt nn.parallel.DistributedDataParallel?
-# DDP kennt unsere TP-Partitionierung nicht — es würde versuchen
-# alle Parameter mit AllReduce zu synchronisieren, auch über TP-Ranks,
-# was falsch wäre (TP-Ranks haben verschiedene Gewicht-Slices).
-# Wir müssen explizit nur über die DP-Gruppe synchen.
-# ---------------------------------------------------------------------------
+# DP gradient sync. Why by hand instead of DDP? DDP doesn't know about our TP
+# split and would try to all-reduce every param across all ranks, including TP
+# ranks that hold *different* weight slices. So we only reduce over the DP group.
 
 def register_dp_grad_hooks(model: nn.Module) -> list:
-    """Registriert AllReduce-Hooks über die DP-Gruppe für alle Parameter."""
+    """All-reduce-over-DP hooks for every param."""
     dp_group  = get_dp_group()
     dp_size   = get_dp_world_size()
     hooks     = []
 
     if dp_size <= 1:
-        return hooks  # kein DP → keine Synchronisation nötig
+        return hooks  # no DP, nothing to sync
 
     def make_hook(p):
         def hook(grad):
-            # AllReduce summiert Gradienten aller DP-Replikas.
-            # dp_all_reduce ist NVTX-gewrappt ("comm/dp_allreduce") sodass
-            # nsys den DP-Sync klar vom TP-Sync unterscheidet.
-            # Division ergibt den Durchschnitt (entspricht mittlerem Batch-Gradient).
+            # sum grads across DP replicas then divide for the mean.
+            # dp_all_reduce is NVTX-wrapped ("comm/dp_allreduce") so nsys keeps
+            # DP sync visually separate from TP sync.
             dp_all_reduce(grad)
             grad.div_(dp_size)
             return grad
@@ -122,20 +99,16 @@ def register_dp_grad_hooks(model: nn.Module) -> list:
     return hooks
 
 
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
-
 def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument("--tp_size",       type=int,   required=True,
-                   help="Tensor-Parallel Größe. DP-Größe = nproc_per_node // tp_size.")
+                   help="tensor-parallel size. DP size = nproc_per_node // tp_size.")
     p.add_argument("--n_embd",        type=int,   default=256)
     p.add_argument("--n_head",        type=int,   default=8)
     p.add_argument("--n_layer",       type=int,   default=4)
     p.add_argument("--context_len",   type=int,   default=128)
     p.add_argument("--batch_size",    type=int,   default=16,
-                   help="Batch-Größe pro GPU. Effektiv = batch_size × dp_size.")
+                   help="batch size per GPU. Effective = batch_size * dp_size.")
     p.add_argument("--lr",            type=float, default=3e-4)
     p.add_argument("--max_iters",     type=int,   default=2_000)
     p.add_argument("--eval_interval", type=int,   default=200)
@@ -154,15 +127,15 @@ def main():
     tp_rank = get_tp_rank()
     dp_rank = get_dp_rank()
 
-    # Daten-Seed: verschieden pro DP-Rank → verschiedene Batches
-    # Modell-Seed: gleich → identische Initialisierung
+    # data seed differs per DP rank (different batches); model seed is shared
+    # (identical init)
     torch.manual_seed(args.seed + dp_rank)
     dataset = CharDataset(context_len=args.context_len)
 
     if is_main_process():
         print_process_layout(world_size, tp_size)
 
-    # Modell: alle Ranks identischer Seed für Initialisierung
+    # same seed on every rank for init
     torch.manual_seed(args.seed)
     cfg = GPTConfig(
         vocab_size  = dataset.vocab_size,
@@ -173,22 +146,20 @@ def main():
     )
     model = ParallelGPT(cfg).to(device)
 
-    # Broadcast replizierter Parameter von Rank 0 an alle.
-    # TP-Parameter (q/k/v_proj, out_proj, fc1, fc2) sind intentional verschieden
-    # (jeder Rank hat seinen Slice).
+    # broadcast the replicated params from rank 0; TP params (q/k/v_proj,
+    # out_proj, fc1, fc2) are meant to differ per rank
     tp_param_keywords = ("q_proj", "k_proj", "v_proj", "out_proj", "fc1", "fc2")
     for name, param in model.named_parameters():
         if not any(kw in name for kw in tp_param_keywords):
             dist.broadcast(param.data, src=0)
 
     if is_main_process():
-        print(f"Modell      : {model.num_params():,} params/rank")
-        print(f"Eff. Batch  : {args.batch_size} × {dp_size} = {args.batch_size * dp_size}")
-        print(f"TP AllReduce: {cfg.n_layer * 2}/step (innerhalb TP-Gruppe)")
-        print(f"DP AllReduce: {sum(1 for _ in model.parameters())}/step (über DP-Gruppe)")
+        print(f"Model       : {model.num_params():,} params/rank")
+        print(f"Eff. batch  : {args.batch_size} x {dp_size} = {args.batch_size * dp_size}")
+        print(f"TP AllReduce: {cfg.n_layer * 2}/step (within TP group)")
+        print(f"DP AllReduce: {sum(1 for _ in model.parameters())}/step (over DP group)")
         print()
 
-    # DP-Gradient-Hooks registrieren
     hooks     = register_dp_grad_hooks(model)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, betas=(0.9, 0.95))
 
@@ -216,7 +187,7 @@ def main():
                 elapsed  = time.perf_counter() - t0
                 toks_eff = args.batch_size * args.context_len * args.eval_interval * dp_size
                 print(f"step {step:5d}/{args.max_iters}  loss={loss.item():.4f}"
-                      f"  {toks_eff/elapsed:,.0f} tok/s (eff., {dp_size} DP-Replikas)")
+                      f"  {toks_eff/elapsed:,.0f} tok/s (eff., {dp_size} DP replicas)")
                 t0 = time.perf_counter()
 
             if prof.is_done(step):

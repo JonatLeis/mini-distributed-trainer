@@ -1,20 +1,16 @@
 #!/bin/bash
-# Stage 3 — Tensor Parallelism
+# Stage 3: tensor parallelism
 #
-# Normal (4 GPUs, tp_size=4):
-#   sbatch slurm/run_stage03.sh
-#
-# Mit nsys:
+#   sbatch slurm/run_stage03.sh                     # 4 GPUs, tp_size=4
 #   PROFILE_MODE=nsys sbatch slurm/run_stage03.sh
 #
-# Was man in den Profilen sieht:
-#   nsys: 2 AllReduce pro Transformer-Block (nach Attention + MLP).
-#         NVTX-Ranges "comm/tp_allreduce" liegen direkt über den
-#         ncclAllReduce-Kerneln.
-#         Frage: Wie groß ist der AllReduce-Anteil an der Gesamtzeit?
-#         Wenn er >20% ist → tp_size zu hoch für das Modell.
-#   ncu:  ColumnParallelLinear matmul: kleiner als Baseline?
-#         Roofline zeigt ob wir noch compute-bound sind.
+# What the profiles show:
+#   nsys: 2 all-reduces per block (after attention + MLP). The "comm/tp_allreduce"
+#         NVTX ranges sit right above the ncclAllReduce kernels. How big is the
+#         all-reduce share of total time? >20% means tp_size is too high for the
+#         model.
+#   ncu:  ColumnParallelLinear matmul, smaller than baseline? Roofline shows if
+#         we're still compute-bound.
 
 #SBATCH --job-name=stage03_tp
 #SBATCH --partition=rivulet

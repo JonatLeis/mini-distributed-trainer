@@ -1,16 +1,10 @@
-"""
-Dünner NVTX-Wrapper mit no-op Fallback wenn CUDA nicht verfügbar.
+"""Thin NVTX wrapper, no-op when CUDA isn't around.
 
-NVTX-Ranges erscheinen in Nsight Systems als farbige Balken auf der
-"NVTX" Zeile — direkt über den CUDA-Kernel-Zeilen. Damit sieht man
-sofort welcher Python-Codeabschnitt welche Kernel ausgelöst hat.
-
-Verwendung:
-    from tools.nvtx import rng
+NVTX ranges show up as colored bars on the "NVTX" row in Nsight Systems, right
+above the kernel rows, so you can tell which chunk of python fired which kernel.
 
     with rng("forward"):
         logits, loss = model(x, y)
-
     with rng("allreduce/tp"):
         dist.all_reduce(tensor, group=tp_group)
 """
@@ -20,9 +14,8 @@ from typing import Generator
 
 try:
     import torch
-    # torch.cuda.nvtx ist importierbar, aber auf CPU-only-Builds
-    # werfen range_push/range_pop zur Laufzeit eine RuntimeError.
-    # Daher testen wir einen echten Push/Pop beim Import.
+    # torch.cuda.nvtx imports fine but range_push/pop throw at runtime on
+    # CPU-only builds, so probe with a real push/pop here
     torch.cuda.nvtx.range_push("_probe")
     torch.cuda.nvtx.range_pop()
     _push = torch.cuda.nvtx.range_push
@@ -34,7 +27,7 @@ except Exception:
 
 @contextlib.contextmanager
 def rng(name: str) -> Generator[None, None, None]:
-    """NVTX-Range als Context-Manager.  No-op wenn CUDA nicht verfügbar."""
+    """NVTX range as a context manager. No-op when CUDA isn't available."""
     if _AVAILABLE:
         _push(name)
     try:
@@ -45,7 +38,7 @@ def rng(name: str) -> Generator[None, None, None]:
 
 
 def mark(name: str) -> None:
-    """Einzelner NVTX-Marker (Punkt, keine Dauer)."""
+    """Single NVTX marker (a point, no duration)."""
     if _AVAILABLE:
         torch.cuda.nvtx.range_push(name)
         torch.cuda.nvtx.range_pop()

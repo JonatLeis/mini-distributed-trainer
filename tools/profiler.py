@@ -1,41 +1,22 @@
-"""
-Training-Profiling-Utility für nsys und ncu.
+"""Profiling helper for nsys and ncu.
 
-Wie nsys und ncu zusammenspielen:
-  nsys  → Zeitstrahl: wann laufen welche Kernel, NCCL-Ops, Memory-Copies.
-           Gut für: Overlap-Analyse, Idle-Zeit, AllReduce-Kosten.
-  ncu   → Pro-Kernel-Details: Roofline, Occupancy, Memory-Bandwidth.
-           Gut für: Kernel-Effizienz, ob ein Custom-Kernel den PyTorch-
-           Kernel schlägt.
+nsys is the timeline: when kernels / NCCL ops / copies run, good for overlap,
+idle time, all-reduce cost. ncu is per-kernel detail: roofline, occupancy,
+bandwidth, good for asking whether a custom kernel actually beats PyTorch's.
 
-Capture-Range-Mechanismus:
-  nsys profile --capture-range=cudaProfilerApi ...
-  → nsys nimmt NUR den Bereich auf zwischen
-      cudaProfilerStart()  ←  ProfilingContext.__enter__
-      cudaProfilerStop()   ←  ProfilingContext.__exit__
-  Das spart riesige Trace-Dateien und vermeidet Warmup-Rauschen.
+We wrap the profiling window in cudaProfilerStart/Stop (ProfilingContext
+__enter__/__exit__) and run with --capture-range=cudaProfilerApi, so nsys only
+records the interesting steps, not warmup noise. ncu replays each kernel many
+times, so profile just a few steps and only rank 0 (the rest would time out).
 
-ncu-Replay-Mechanismus:
-  ncu replayed jeden Kernel mehrfach um Metriken zu sammeln.
-  Daher: NUR wenige Steps profilen (profile_steps=3 reicht).
-  Bei distributed: nur Rank 0 profilen (andere würden timeouten).
-
-Typische Verwendung in train.py:
-    from tools.profiler import ProfilingContext, add_profiling_args
-
-    parser = argparse.ArgumentParser()
-    add_profiling_args(parser)
-    args = parser.parse_args()
-
+Usage:
     with ProfilingContext(args, rank=rank) as prof:
         for step in range(1, args.max_iters + 1):
             prof.step_start(step)
             with prof.rng("data"):     x, y = get_batch(...)
             with prof.rng("forward"):  _, loss = model(x, y)
             with prof.rng("backward"): loss.backward()
-            with prof.rng("optimizer"):
-                optimizer.step()
-                optimizer.zero_grad()
+            with prof.rng("optimizer"): optimizer.step(); optimizer.zero_grad()
             prof.step_end(step)
 """
 
@@ -50,34 +31,30 @@ from tools.nvtx import rng as nvtx_rng
 
 
 def add_profiling_args(parser: argparse.ArgumentParser) -> None:
-    """Fügt --profile_mode, --profile_warmup, --profile_steps zu ArgumentParser."""
+    """Adds --profile_mode, --profile_warmup, --profile_steps to the parser."""
     g = parser.add_argument_group("profiling")
     g.add_argument(
         "--profile_mode", choices=["none", "nsys", "ncu"], default="none",
         help=(
-            "none: kein Profiling  |  "
-            "nsys: cudaProfilerApi-Range für Nsight Systems  |  "
-            "ncu: wie nsys, aber nur Rank 0 (ncu replayed Kernel)"
+            "none: off  |  "
+            "nsys: cudaProfilerApi range for Nsight Systems  |  "
+            "ncu: like nsys but rank 0 only (ncu replays kernels)"
         ),
     )
     g.add_argument(
         "--profile_warmup", type=int, default=5,
-        help="Anzahl Warmup-Steps bevor Profiling beginnt.",
+        help="warmup steps before profiling starts.",
     )
     g.add_argument(
         "--profile_steps", type=int, default=5,
-        help="Anzahl Steps die aufgezeichnet werden.",
+        help="steps to record.",
     )
 
 
 class ProfilingContext:
-    """
-    Context-Manager der cudaProfilerStart/Stop um das Profiling-Fenster legt
-    und NVTX-Ranges pro Step emittiert.
-
-    Wenn profile_mode='ncu': nur Rank 0 aktiv (andere würden durch das
-    Kernel-Replay des ncu-Profilers timeouten).
-    """
+    """Wraps the profiling window in cudaProfilerStart/Stop and emits a per-step
+    NVTX range. With profile_mode='ncu' only rank 0 is active (the others would
+    time out on ncu's kernel replay)."""
 
     def __init__(self, args, rank: int = 0):
         self.mode     = getattr(args, "profile_mode", "none")
@@ -109,18 +86,18 @@ class ProfilingContext:
         if not self._should_profile:
             return
 
-        # Profiling-Fenster starten (nach Warmup)
+        # open the window after warmup
         if step == self.warmup + 1 and not self._started:
             try:
                 torch.cuda.cudart().cudaProfilerStart()
                 self._started = True
                 self._active  = True
             except Exception:
-                # Kein CUDA-Build oder kein Profiler verfügbar — kein crash
+                # no CUDA build or no profiler around, don't crash
                 self._active = False
                 return
 
-        # Fenster schließen
+        # close the window
         if step == self.warmup + self.n_steps + 1 and self._started:
             try:
                 torch.cuda.cudart().cudaProfilerStop()
@@ -138,7 +115,7 @@ class ProfilingContext:
 
     @contextlib.contextmanager
     def rng(self, name: str) -> Generator[None, None, None]:
-        """NVTX-Range — no-op wenn Profiling nicht aktiv oder CUDA nicht da."""
+        """NVTX range, no-op when profiling is off or CUDA isn't there."""
         if self._active:
             with nvtx_rng(name):
                 yield
@@ -146,7 +123,7 @@ class ProfilingContext:
             yield
 
     def is_done(self, step: int) -> bool:
-        """True wenn das Profiling-Fenster abgeschlossen ist — kann Training beenden."""
+        """True once the profiling window is done, so training can bail early."""
         if not self._should_profile:
             return False
         return step >= self.warmup + self.n_steps + 1

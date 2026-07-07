@@ -1,17 +1,12 @@
-"""
-Stage 3 — Tensor Parallelism Training.
+"""Stage 3: tensor-parallel training.
 
-Launch (z.B. 4 GPUs, tp_size=4):
     torchrun --standalone --nproc_per_node=4 stage_03_tensor_parallel/train.py --tp_size 4
-
-Launch (2 GPUs):
     torchrun --standalone --nproc_per_node=2 stage_03_tensor_parallel/train.py --tp_size 2
 
-Was anders ist als Stage 1:
-  - Jeder Rank hält nur einen SLICE der Attention-/MLP-Gewichte.
-  - Alle Ranks bekommen den GLEICHEN Minibatch (kein Datasplit wie bei DDP).
-  - 2 AllReduce pro Transformer-Block synchronisieren die partiellen Ergebnisse.
-  - Effektiver Batch = batch_size (unverändert, da kein Data-Split).
+Different from stage 1: each rank holds only a slice of the attention/MLP
+weights, every rank sees the *same* minibatch (no data split like DDP), and
+2 all-reduces per block stitch the partial results back together. Effective
+batch = batch_size, unchanged.
 """
 
 import argparse
@@ -33,7 +28,7 @@ from tools.profiler  import ProfilingContext, add_profiling_args
 def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument("--tp_size",       type=int,   required=True,
-                   help="Tensor-Parallel Größe (muss = nproc_per_node sein)")
+                   help="tensor-parallel size (must equal nproc_per_node)")
     p.add_argument("--n_embd",        type=int,   default=256)
     p.add_argument("--n_head",        type=int,   default=8)
     p.add_argument("--n_layer",       type=int,   default=4)
@@ -63,16 +58,15 @@ def main():
         n_layer     = args.n_layer,
     )
 
-    # Alle Ranks initialisieren das Modell mit demselben Seed.
-    # TP-Schichten (Column/Row) initialisieren nur ihren jeweiligen Slice.
-    # Die replikierten Gewichte (Embedding, LN, Head) sind auf allen Ranks identisch.
+    # same seed everywhere: TP layers init only their slice, the replicated
+    # weights (embedding, LN, head) come out identical on every rank
     model = ParallelGPT(cfg).to(device)
 
-    # Broadcast replizierter Parameter von Rank 0 (Embedding, LN, Head)
-    # TP-Parameter sind korrekt initialisiert via seed, kein Broadcast nötig.
+    # broadcast the replicated params from rank 0; TP params are already correct
+    # via the seed, so skip them
     for name, param in model.named_parameters():
         if any(tp_layer in name for tp_layer in ["q_proj", "k_proj", "v_proj", "out_proj", "fc1", "fc2"]):
-            continue  # TP-Gewichte: jeder Rank hat seinen Slice, OK
+            continue  # sharded, each rank keeps its own slice
         dist.broadcast(param.data, src=0)
 
     if is_main_process():

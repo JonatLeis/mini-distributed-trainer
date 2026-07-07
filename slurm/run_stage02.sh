@@ -1,18 +1,15 @@
 #!/bin/bash
-# Stage 2 — Data Parallelism (DDP)
+# Stage 2: data parallelism (DDP)
 #
-# Normal:
 #   sbatch slurm/run_stage02.sh
-#
-# Mit nsys:
 #   PROFILE_MODE=nsys sbatch slurm/run_stage02.sh
 #
-# Was man in den Profilen sieht:
-#   nsys: AllReduce-Balken auf der NCCL-Zeile. Sieht man Overlap
-#         zwischen NCCL und backward? DDP pipelined Bucket-AllReduce
-#         mit dem Backward-Pass — das sollte sichtbar sein.
-#   Vergleich manual vs ddp: bei manual feuert AllReduce seriell
-#   pro Parameter, bei ddp in Buckets → weniger Kommunikations-Overhead.
+# What the profiles show:
+#   nsys: all-reduce bars on the NCCL row. Any overlap between NCCL and backward?
+#         DDP pipelines its bucketed all-reduce with the backward pass, so it
+#         should be visible.
+#   manual vs ddp: manual fires all-reduce serially per param, ddp in buckets ->
+#   less comm overhead.
 
 #SBATCH --job-name=stage02_dp
 #SBATCH --partition=rivulet
@@ -38,7 +35,7 @@ if [ "$PROFILE_MODE" != "none" ]; then
                   --profile_steps  $PROFILE_STEPS"
 fi
 
-# Manual mode zeigt die nackten AllReduce-Hooks
+# manual mode shows the bare all-reduce hooks
 $LAUNCH torchrun \
     --standalone \
     --nproc_per_node="$NPROC" \
@@ -52,5 +49,5 @@ $LAUNCH torchrun \
         --eval_interval 100 \
         $PROFILE_ARGS
 
-# Zum Vergleich DDP:
+# for comparison, DDP:
 # --mode ddp

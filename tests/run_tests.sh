@@ -10,7 +10,7 @@
 #   bash tests/run_tests.sh softmax   # fused-softmax kernel only (1 GPU)
 #
 # Logs: logs/test_<name>_<JOB_ID>.log
-# Exit code from each job is propagated — non-zero means FAILED.
+# Each job's exit code is propagated, non-zero means FAILED.
 
 set -euo pipefail
 mkdir -p logs
@@ -31,7 +31,7 @@ run_tp() {
         --output=logs/test_tp_%j.log \
         --error=logs/test_tp_%j.err \
         --wrap="bash -c 'source slurm/common.sh && torchrun --standalone --nproc_per_node=2 tests/test_tp_correctness.py'"
-    echo "TP test done — see logs/test_tp_*.log"
+    echo "TP test done, see logs/test_tp_*.log"
 }
 
 run_dp() {
@@ -48,7 +48,7 @@ run_dp() {
         --output=logs/test_dp_%j.log \
         --error=logs/test_dp_%j.err \
         --wrap="bash -c 'source slurm/common.sh && torchrun --standalone --nproc_per_node=2 tests/test_dp_correctness.py'"
-    echo "DP test done — see logs/test_dp_*.log"
+    echo "DP test done, see logs/test_dp_*.log"
 }
 
 run_softmax() {
@@ -65,7 +65,7 @@ run_softmax() {
         --output=logs/test_softmax_%j.log \
         --error=logs/test_softmax_%j.err \
         --wrap="bash -c 'source slurm/common.sh && python tests/test_fused_softmax.py'"
-    echo "Softmax test done — see logs/test_softmax_*.log"
+    echo "Softmax test done, see logs/test_softmax_*.log"
 }
 
 case "$MODE" in

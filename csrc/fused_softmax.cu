@@ -2,28 +2,13 @@
 #include <cuda_runtime.h>
 #include <torch/extension.h>
 
-// ---------------------------------------------------------------------------
-// Fused Softmax — forward + backward in a single kernel launch each.
-//
-// Why "fused"? A naive softmax in PyTorch materialises intermediate tensors and
-// makes several passes over HBM:
-//   1. reduce max
-//   2. exp(x - max)         (writes a temporary)
-//   3. reduce sum
-//   4. divide by sum
-//
-// Our forward kernel stages the row into SHARED MEMORY once, computes max / exp /
-// sum / normalize entirely from shared memory, and writes the result once. That
-// is a genuine 1 HBM read + 1 HBM write per row (the fast path below). Each CUDA
-// block handles exactly one row of the (n_rows, n_cols) matrix; threads stride
-// over columns and reduce through a small shared-memory scratch buffer.
-//
-// If a row is too large to fit in shared memory (n_cols + BLOCK_SIZE floats > the
-// 48 KB default), we fall back to a global-memory kernel that re-reads the row.
-// The host dispatcher in fused_softmax_forward() picks the path.
-// ---------------------------------------------------------------------------
+// Fused softmax. Naive torch softmax makes ~4 HBM passes (max, exp+tmp, sum,
+// div); we stage one row into shared memory and do max/exp/sum/normalize from
+// there, so 1 read + 1 write per row. One block per row, threads stride the
+// columns. Rows too big for smem (n_cols + BLOCK floats > 48 KB) take the
+// global-memory fallback that re-reads. Dispatcher picks the path below.
 
-// --- Fast path: row cached in dynamic shared memory (1 HBM read + 1 HBM write) ---
+// fast path: row cached in dynamic shared memory (1 read + 1 write)
 template <int BLOCK_SIZE>
 __global__ void softmax_forward_smem_kernel(
     const float* __restrict__ input,
@@ -31,8 +16,8 @@ __global__ void softmax_forward_smem_kernel(
     int n_cols)
 {
     extern __shared__ float smem[];
-    float* row    = smem;            // n_cols floats — the cached row
-    float* reduce = smem + n_cols;   // BLOCK_SIZE floats — reduction scratch
+    float* row    = smem;            // n_cols floats: the cached row
+    float* reduce = smem + n_cols;   // BLOCK_SIZE floats: reduction scratch
 
     const int r   = blockIdx.x;
     const int tid = threadIdx.x;
@@ -40,12 +25,12 @@ __global__ void softmax_forward_smem_kernel(
     const float* row_in  = input  + (long)r * n_cols;
     float*       row_out = output + (long)r * n_cols;
 
-    // --- the only HBM read: stage the row into shared memory ---
+    // the only HBM read: stage the row into shared memory
     for (int col = tid; col < n_cols; col += BLOCK_SIZE)
         row[col] = row_in[col];
     __syncthreads();
 
-    // --- row max (numerical stability), reduced over the cached row ---
+    // row max for numerical stability, reduced over the cached row
     float local_max = -INFINITY;
     for (int col = tid; col < n_cols; col += BLOCK_SIZE)
         local_max = fmaxf(local_max, row[col]);
@@ -59,7 +44,7 @@ __global__ void softmax_forward_smem_kernel(
     const float row_max = reduce[0];
     __syncthreads();
 
-    // --- exp(x - max) in place in shared memory + sum reduction ---
+    // exp(x - max) in place + sum reduction
     float local_sum = 0.f;
     for (int col = tid; col < n_cols; col += BLOCK_SIZE) {
         float e  = expf(row[col] - row_max);
@@ -75,12 +60,12 @@ __global__ void softmax_forward_smem_kernel(
     }
     const float inv_sum = 1.f / reduce[0];
 
-    // --- the only HBM write: normalized probabilities ---
+    // the only HBM write: normalized probabilities
     for (int col = tid; col < n_cols; col += BLOCK_SIZE)
         row_out[col] = row[col] * inv_sum;
 }
 
-// --- Fallback path: row does not fit in shared memory (re-reads from HBM) ---
+// fallback path: row does not fit in smem, re-reads from HBM
 template <int BLOCK_SIZE>
 __global__ void softmax_forward_global_kernel(
     const float* __restrict__ input,
@@ -132,10 +117,7 @@ __global__ void softmax_forward_global_kernel(
         row_out[col] = row_out[col] / row_sum;
 }
 
-// ---------------------------------------------------------------------------
-// Backward:  grad_in_i = p_i * (grad_out_i - dot(grad_out, p))
-// where p = softmax(x) saved from forward.
-// ---------------------------------------------------------------------------
+// backward: grad_in_i = p_i * (grad_out_i - dot(grad_out, p)), p from forward
 template <int BLOCK_SIZE>
 __global__ void softmax_backward_kernel(
     const float* __restrict__ output,    // saved forward output (probabilities)
@@ -171,9 +153,7 @@ __global__ void softmax_backward_kernel(
         row_grad_in[col] = row_p[col] * (row_grad_out[col] - dot);
 }
 
-// ---------------------------------------------------------------------------
-// C++ dispatch functions called from Python via pybind11
-// ---------------------------------------------------------------------------
+// dispatchers called from python via pybind11
 
 torch::Tensor fused_softmax_forward(torch::Tensor input) {
     TORCH_CHECK(input.is_cuda(),  "fused_softmax: input must be a CUDA tensor");
@@ -185,9 +165,8 @@ torch::Tensor fused_softmax_forward(torch::Tensor input) {
     auto output = torch::empty_like(input);
 
     constexpr int BLOCK = 256;
-    // Fast path needs (n_cols cached row + BLOCK reduction scratch) floats per
-    // block. Cap at 48 KB (default max dynamic shared memory without opt-in);
-    // larger rows fall back to the re-reading global-memory kernel.
+    // fast path wants (row + reduction scratch) floats; 48 KB is the default
+    // dynamic smem cap without opt-in, bigger rows go to the global kernel.
     const size_t smem_bytes = (size_t)(n_cols + BLOCK) * sizeof(float);
     if (smem_bytes <= 48 * 1024) {
         softmax_forward_smem_kernel<BLOCK><<<n_rows, BLOCK, smem_bytes>>>(

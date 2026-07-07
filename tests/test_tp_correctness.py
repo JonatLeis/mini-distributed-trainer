@@ -1,17 +1,8 @@
-"""
-TP Correctness Test — verifies ParallelGPT (tp_size=2) produces the same
-forward loss as the reference GPT when given identical weights and input.
+"""Checks ParallelGPT (tp_size=2) gives the same forward loss as the reference
+GPT on identical weights and input. Build the reference, shard its weights into
+ParallelGPT (column -> slice dim 0, row -> slice dim 1, replicated -> copy), run
+both in eval (dropout=0), assert |ref_loss - par_loss| < 1e-5 on every rank.
 
-Strategy:
-  1. Create reference GPT on all ranks (broadcast weights from rank 0).
-  2. Shard those weights into ParallelGPT:
-       ColumnParallel  → slice weight along dim 0 (output axis)
-       RowParallel     → slice weight along dim 1 (input axis)
-       Replicated      → copy unchanged
-  3. Run both models in eval mode (dropout=0) on the same batch.
-  4. Assert |ref_loss − par_loss| < 1e-5 on every rank.
-
-Run:
     torchrun --standalone --nproc_per_node=2 tests/test_tp_correctness.py
 """
 
@@ -48,9 +39,9 @@ def _shard_row(full: torch.Tensor, tp_rank: int, tp_size: int) -> torch.Tensor:
 def copy_ref_to_parallel(
     ref: GPT, par: ParallelGPT, tp_rank: int, tp_size: int
 ) -> None:
-    """Copy and shard weights from reference GPT into ParallelGPT."""
+    """Copy and shard the reference weights into ParallelGPT."""
 
-    # ── Replicated: embedding, final norm, head (weight-tied, skip) ─────────
+    # replicated: embedding, final norm (head is weight-tied, skip)
     par.tok_emb.weight.data.copy_(ref.tok_emb.weight.data)
     par.pos_emb.weight.data.copy_(ref.pos_emb.weight.data)
     par.ln_f.weight.data.copy_(ref.ln_f.weight.data)
@@ -59,28 +50,28 @@ def copy_ref_to_parallel(
     for ref_blk, par_blk in zip(ref.blocks, par.blocks):
         n = ref_blk.attn.n_embd
 
-        # LayerNorm — replicated
+        # LayerNorm, replicated
         par_blk.ln1.weight.data.copy_(ref_blk.ln1.weight.data)
         par_blk.ln1.bias.data.copy_(ref_blk.ln1.bias.data)
         par_blk.ln2.weight.data.copy_(ref_blk.ln2.weight.data)
         par_blk.ln2.bias.data.copy_(ref_blk.ln2.bias.data)
 
-        # attn q/k/v → three ColumnParallel projections. The reference uses a fused
-        # qkv weight (3*n_embd, n_embd) laid out as [Q | K | V]; split it back into
-        # the three blocks, then column-shard each (head-aligned slice along dim 0).
-        # This is exactly why the parallel model uses three projections: a contiguous
-        # slice of the *fused* matrix would mix Q/K/V across heads (see layers.py).
+        # attn q/k/v -> three ColumnParallel projections. The reference's fused qkv
+        # weight (3*n_embd, n_embd) is [Q | K | V]; split it back, then column-shard
+        # each (head-aligned slice along dim 0). Exactly why the parallel model uses
+        # three projections: a contiguous slice of the fused matrix would mix Q/K/V
+        # across heads (see layers.py).
         q_w, k_w, v_w = ref_blk.attn.qkv.weight.data.split(n, dim=0)
         par_blk.attn.q_proj.weight.data.copy_(_shard_col(q_w, tp_rank, tp_size))
         par_blk.attn.k_proj.weight.data.copy_(_shard_col(k_w, tp_rank, tp_size))
         par_blk.attn.v_proj.weight.data.copy_(_shard_col(v_w, tp_rank, tp_size))
 
-        # attn.out_proj → RowParallel, weight (n_embd, n_embd//tp), no bias
+        # attn.out_proj -> RowParallel, weight (n_embd, n_embd//tp), no bias
         par_blk.attn.out_proj.weight.data.copy_(
             _shard_row(ref_blk.attn.out_proj.weight.data, tp_rank, tp_size)
         )
 
-        # mlp.fc1 → ColumnParallel, weight (4*n_embd//tp, n_embd) + sharded bias
+        # mlp.fc1 -> ColumnParallel, weight (4*n_embd//tp, n_embd) + sharded bias
         par_blk.mlp.fc1.weight.data.copy_(
             _shard_col(ref_blk.mlp.fc1.weight.data, tp_rank, tp_size)
         )
@@ -89,7 +80,7 @@ def copy_ref_to_parallel(
             ref_blk.mlp.fc1.bias.data[tp_rank * fc1_rows : (tp_rank + 1) * fc1_rows]
         )
 
-        # mlp.fc2 → RowParallel, weight (n_embd, 4*n_embd//tp); bias replicated
+        # mlp.fc2 -> RowParallel, weight (n_embd, 4*n_embd//tp); bias replicated
         par_blk.mlp.fc2.weight.data.copy_(
             _shard_row(ref_blk.mlp.fc2.weight.data, tp_rank, tp_size)
         )
@@ -104,7 +95,7 @@ def main():
     device   = torch.device(f"cuda:{rank}")
     tp_rank  = get_tp_rank()
 
-    # Small model — dropout=0 so deterministic comparison is exact
+    # small model, dropout=0 so the comparison is exact
     ref_cfg = RefConfig(vocab_size=65, context_len=32, n_embd=64, n_head=4,
                         n_layer=2, dropout=0.0)
     par_cfg = ParConfig(vocab_size=65, context_len=32, n_embd=64, n_head=4,

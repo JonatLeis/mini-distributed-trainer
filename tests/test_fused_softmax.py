@@ -1,16 +1,9 @@
-"""
-Fused-Softmax Correctness Test — verifies the custom CUDA kernel matches
-PyTorch's softmax for BOTH the forward pass and the analytic backward.
+"""Checks the custom softmax kernel matches PyTorch, forward and analytic
+backward, over a range of attention-shaped (rows, cols). Single GPU, no
+torchrun. Skips cleanly (exit 0) with no CUDA or no built extension, so a green
+run means the kernel actually ran.
 
-Single GPU, no torchrun:
     python tests/test_fused_softmax.py
-
-Skips cleanly (exit 0) if there is no CUDA device or the extension did not
-build — a green run therefore means the kernel was actually exercised.
-
-Checks, over a range of attention-realistic (rows, cols):
-  1. forward :  fused_softmax(x)            ≈ F.softmax(x, dim=-1)
-  2. backward:  d/dx via the fused Function ≈ d/dx via autograd on F.softmax
 """
 
 import sys
@@ -26,7 +19,7 @@ from core.fused_softmax import fused_softmax, has_ext
 ATOL = 1e-5
 RTOL = 1e-4
 
-# (rows, cols) — cols is the softmax dimension (= key length in attention)
+# (rows, cols), cols is the softmax dim (= key length in attention)
 SIZES = [
     (256, 128),
     (1024, 256),
@@ -38,10 +31,10 @@ SIZES = [
 
 def main() -> None:
     if not torch.cuda.is_available():
-        print("[skip] no CUDA device — fused softmax needs a GPU.")
+        print("[skip] no CUDA device, fused softmax needs a GPU.")
         return
     if not has_ext():
-        print("[skip] custom extension not built — set DIST_TRAIN_EXT_VERBOSE=1 "
+        print("[skip] extension not built, set DIST_TRAIN_EXT_VERBOSE=1 "
               "and check the build log. (F.softmax fallback is untestable here.)")
         return
 
@@ -53,13 +46,13 @@ def main() -> None:
     for rows, cols in SIZES:
         x = torch.randn(rows, cols, device=device, dtype=torch.float32)
 
-        # --- forward ---
+        # forward
         out_fused = fused_softmax(x)
         out_ref   = F.softmax(x, dim=-1)
         fwd_err   = (out_fused - out_ref).abs().max().item()
         fwd_ok    = torch.allclose(out_fused, out_ref, atol=ATOL, rtol=RTOL)
 
-        # --- backward (compare gradients for the same upstream grad) ---
+        # backward: same upstream grad through both paths
         g = torch.randn(rows, cols, device=device, dtype=torch.float32)
 
         xf = x.clone().requires_grad_(True)

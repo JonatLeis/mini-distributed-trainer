@@ -1,22 +1,11 @@
-"""
-Lazy JIT loader for the CUDA extension (fused softmax + ring all-reduce).
+"""Lazy JIT loader for the CUDA extension (fused softmax + ring all-reduce).
 
-Why JIT instead of AOT (`python setup.py build_ext`)?
-  - The setup phase never fails on toolchain incompatibility — the venv is
-    always usable, even when nvcc can't build the extension on this host.
-  - The extension is treated as truly optional: training works without it
-    via the F.softmax fallback.
-  - First call triggers a one-time build (~10-30 s) and caches the .so in
-    ~/.cache/torch_extensions/; subsequent imports are instantaneous.
-
-Caveat:
-  JIT uses the SAME nvcc and the SAME system headers as AOT. If the host
-  compiler is incompatible (e.g. CUDA 12.1's nvcc cannot parse Debian 13's
-  glibc + g++-14 headers), JIT will fail too — just at first use instead of
-  at install time. Set CUDA_HOST_CXX=/path/to/older/g++ to override.
-
-Debug:
-  DIST_TRAIN_EXT_VERBOSE=1  → print full ninja/nvcc build log
+JIT, not AOT, so a broken toolchain never bricks the venv: the extension is
+optional and training falls back to F.softmax. First call builds and caches
+the .so (~10-30s), later imports are free. Same nvcc as AOT though, so if the
+host compiler is incompatible it still fails, just at first use instead of at
+install. Point CUDA_HOST_CXX at an older g++ to override.
+DIST_TRAIN_EXT_VERBOSE=1 dumps the build log.
 """
 
 from __future__ import annotations
@@ -31,11 +20,7 @@ _CSRC_DIR = Path(__file__).resolve().parent.parent / "csrc"
 
 @lru_cache(maxsize=1)
 def try_load_ext():
-    """JIT-build (or load from cache) the CUDA extension.
-
-    Returns the loaded module on success, or None if the build fails.
-    Result is memoised so repeated calls don't re-attempt the build.
-    """
+    """Build (or load from cache) the extension. None on failure, memoised."""
     try:
         from torch.utils.cpp_extension import load
     except ImportError:
@@ -50,13 +35,12 @@ def try_load_ext():
     nvcc_flags = [
         "-O3",
         "--use_fast_math",
-        # CUDA 12.1 officially supports up to g++ 12; clusters running newer
-        # GCC need this override (the version check is bypassed, but parser
-        # incompatibilities may still cause failures — see module docstring).
+        # CUDA 12.1 only blesses up to g++ 12; newer GCC needs this to skip the
+        # version check (parser mismatches can still bite, see module docstring).
         "-allow-unsupported-compiler",
     ]
 
-    # If the user pointed us at a known-compatible host compiler, use it.
+    # honor an explicit compatible host compiler if given
     host_cxx = os.environ.get("CUDA_HOST_CXX") or os.environ.get("HOST_CXX")
     if host_cxx and Path(host_cxx).exists():
         nvcc_flags.append(f"-ccbin={host_cxx}")

@@ -1,8 +1,4 @@
-"""
-Character-level dataset (tinyshakespeare).
-
-Downloads ~1 MB on first run, then caches locally.
-"""
+"""Char-level tinyshakespeare. Grabs ~1 MB on first run, caches after."""
 
 import os
 import urllib.request
@@ -41,7 +37,7 @@ def get_batch(
     batch_size: int,
     device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Sample random (x, y) pairs where y = x shifted by one token."""
+    """Random (x, y) pairs, y is x shifted by one token."""
     n = len(dataset.data) - dataset.context_len - 1
     offsets = np.random.randint(0, n, size=batch_size)
 

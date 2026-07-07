@@ -1,20 +1,14 @@
 #!/bin/bash
-# Stage 5 — Multi-Node Training
+# Stage 5: multi-node training
 #
-# 2 Nodes × 4 GPUs = 8 GPUs (tp=2, dp=4):
-#   sbatch slurm/run_stage05.sh
+#   sbatch slurm/run_stage05.sh                     # 2 nodes x 4 GPUs = 8, tp=2 dp=4
+#   PROFILE_MODE=nsys sbatch slurm/run_stage05.sh   # only node 0, one file per node
+#   RESUME=1 sbatch slurm/run_stage05.sh            # resume from checkpoint
 #
-# Mit nsys (nur Node 0 profiliert — per-Node separate Dateien):
-#   PROFILE_MODE=nsys sbatch slurm/run_stage05.sh
-#
-# Resume nach Checkpoint:
-#   RESUME=1 sbatch slurm/run_stage05.sh
-#
-# Was man in den Profilen sieht (Multi-Node vs Single-Node):
-#   nsys: inter-Node AllReduce-Latenz vs NVLink-AllReduce.
-#         Lücken zwischen forward-Ende und nächstem forward-Start zeigen
-#         ob NCCL-Kommunikation den kritischen Pfad blockiert.
-#         NCCL_DEBUG=INFO → nccl.log für Diagnose von IB-Problemen.
+# What the profiles show (multi-node vs single-node):
+#   nsys: inter-node all-reduce latency vs NVLink all-reduce. Gaps between the
+#         end of one forward and the start of the next show whether NCCL comm is
+#         blocking the critical path. NCCL_DEBUG=INFO -> nccl.log for IB issues.
 
 #SBATCH --job-name=stage05_multinode
 #SBATCH --partition=rivulet
@@ -26,9 +20,9 @@
 #SBATCH --time=01:00:00
 #SBATCH --output=logs/stage05_%j.log
 #SBATCH --error=logs/stage05_%j.err
-# B: → SIGUSR1 nur an die Batch-Shell schicken, NICHT an die srun-Tasks selbst.
-# Ohne B: würde torchrun direkt mit "User defined signal 1" sterben bevor der
-# Handler unten den srun ordentlich mit SIGTERM herunterfahren kann.
+# B: sends SIGUSR1 only to the batch shell, NOT the srun tasks. Without B:,
+# torchrun would die with "User defined signal 1" before the handler below can
+# shut srun down cleanly with SIGTERM.
 #SBATCH --signal=B:SIGUSR1@90
 
 mkdir -p logs checkpoints/stage5
@@ -51,18 +45,18 @@ fi
 RESUME_FLAG=""
 [ "${RESUME:-0}" = "1" ] && RESUME_FLAG="--resume"
 
-# Graceful shutdown bei SIGUSR1 (Timeout-Warnung)
+# graceful shutdown on SIGUSR1 (the timeout warning)
 handle_timeout() {
-    echo "[stage05] SIGUSR1 — Checkpoint wird gespeichert..."
+    echo "[stage05] SIGUSR1, saving checkpoint..."
     kill -TERM "$SRUN_PID" 2>/dev/null
     wait "$SRUN_PID"
 }
 trap handle_timeout SIGUSR1
 
-# Multi-Node: srun startet torchrun auf ALLEN Nodes gleichzeitig (1 Task/Node).
-# --rdzv_endpoint statt --master_addr + --node_rank: beim c10d-Backend
-# ermittelt jede torchrun-Instanz ihre node_rank selbst über SLURM_PROCID.
-# SLURM_JOB_ID als rdzv_id verhindert Kollisionen bei parallelen Jobs.
+# multi-node: srun launches torchrun on ALL nodes at once (1 task/node).
+# --rdzv_endpoint instead of --master_addr + --node_rank: with the c10d backend
+# each torchrun instance figures out its own node_rank from SLURM_PROCID.
+# SLURM_JOB_ID as rdzv_id avoids collisions between parallel jobs.
 srun torchrun \
     --nnodes="$SLURM_NNODES" \
     --nproc_per_node="$NPROC_PER_NODE" \

@@ -1,13 +1,6 @@
-"""
-ParallelGPT — tensor-parallele Version des GPT aus Stage 1.
-
-Änderungen gegenüber dem Baseline-Modell:
-  - CausalSelfAttention  →  ParallelCausalSelfAttention
-  - MLP                  →  ParallelMLP
-  - Embedding + Head bleiben repliziert (kein TP — relativ klein)
-
-Kommunikation pro Forward-Pass:
-  n_layer × 2 AllReduce-Operationen (je 1 nach Attention, 1 nach MLP).
+"""ParallelGPT: the stage-1 GPT with the attention and MLP swapped for their
+TP versions. Embedding and head stay replicated (small enough not to bother).
+Costs n_layer * 2 all-reduces per forward, one after attention, one after MLP.
 """
 
 import math
@@ -43,8 +36,8 @@ class ParallelTransformerBlock(nn.Module):
         self.mlp  = ParallelMLP(cfg)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = x + self.attn(self.ln1(x))   # 1× AllReduce (in out_proj)
-        x = x + self.mlp(self.ln2(x))    # 1× AllReduce (in fc2)
+        x = x + self.attn(self.ln1(x))   # 1 all-reduce (in out_proj)
+        x = x + self.mlp(self.ln2(x))    # 1 all-reduce (in fc2)
         return x
 
 
@@ -53,7 +46,7 @@ class ParallelGPT(nn.Module):
         super().__init__()
         self.cfg = cfg
 
-        # Embedding: repliziert auf allen Ranks (klein, kein TP nötig)
+        # embeddings replicated on every rank (small, not worth sharding)
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.n_embd)
         self.pos_emb = nn.Embedding(cfg.context_len, cfg.n_embd)
         self.drop    = nn.Dropout(cfg.dropout)
@@ -63,7 +56,7 @@ class ParallelGPT(nn.Module):
         ])
         self.ln_f = nn.LayerNorm(cfg.n_embd)
 
-        # LM-Head: repliziert, weight-tied mit tok_emb
+        # LM head, replicated, weight-tied with tok_emb
         self.head        = nn.Linear(cfg.n_embd, cfg.vocab_size, bias=False)
         self.head.weight = self.tok_emb.weight
 
