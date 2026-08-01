@@ -2,14 +2,15 @@
 
 **A note on authorship and tooling.** The core functionality in this repository is written by me. The ideas and techniques come from my university coursework and from my own curiosity and independent research. I used AI only for the final step before publishing: the README and the code comments were written with AI assistance, and the repository was cleaned up and prepared for release under my review and correction. The substance is mine, and AI helped me present it clearly.
 
-Im fully aware that there are many distributed training frameworks out there (DeepSpeed, FairScale, ColossalAI, …) and that this repo does not and probably wont ever compete with them. The goal of this repo is **not** to provide a perfectly engineered, production-ready distributed training framework, but to **demonstrate the core concepts of distributed training** and provide me with a playground to experiment with different communication patterns and their performance implications. The repo is therefore intentionally kept simple and educational, rather than feature-complete!
+I'm fully aware that there are many distributed training frameworks out there (DeepSpeed, FairScale, ColossalAI, …) and that this repo does not and probably won't ever compete with them. The goal of this repo is **not** to provide a perfectly engineered, production-ready distributed training framework, but to **demonstrate the core concepts of distributed training** and provide me with a playground to experiment with different communication patterns and their performance implications. The repo is therefore intentionally kept simple and educational, rather than feature-complete!
 
 A five-stage progression from single-GPU baseline to multi-node Tensor + Data Parallelism,
 built on raw PyTorch distributed primitives. Each stage isolates one concept so the
 implementation cost of every communication pattern is measurable in isolation.
 
 Debugged and verified on: NVIDIA A30 (sm\_80, 24 GB), SLURM cluster, PyTorch 2.4 / NCCL 2.20.
-Disclaimer! Any values or measurements that might still be hidden somewhere in the repo were made in an incomplete state on the mentioned A30 gpus. However I lost access to the cluster and cannot reproduce or properly measure the results anymore. The repo is therefore committed as a **skeleton** with the measurement harness in place, but without any verified throughput or profiling numbers. I put _TBD_ placeholders in the tables below to indicate where the numbers will go once I can run the experiments again (most likely on a different cluster). The repo is therefore **not yet a complete, verified reference** — it is a work-in-progress that demonstrates the implementation and measurement methodology, but unfortunately without final measured numbers
+
+**Where the numbers are.** Correctness is verified on real hardware. Throughput and profiling numbers are not filled in yet: I lost access to the original A30 cluster while my measurement jobs were still sitting in the queue, and I would rather commit `_TBD_` placeholders than figures I cannot reproduce. Any stray values still hidden somewhere in the repo were taken on those A30s in an incomplete state, so do not read them as results. What *is* complete is the measurement harness: NVTX instrumentation, `nsys` / `ncu` plumbing, and the benchmark scripts. A benchmark campaign on rented H100 hardware is planned for August 2026 to fill every table below.
 
 ---
 
@@ -19,11 +20,15 @@ Disclaimer! Any values or measurements that might still be hidden somewhere in t
 > data-parallel equivalence tests (`tests/`) pass on the cluster, and the
 > fused-softmax CUDA kernel builds and matches PyTorch numerically.
 >
-> **Throughput and profiling numbers are not yet filled in.** The measurement
+> **Throughput and profiling numbers are not filled in yet.** The measurement
 > harness (NVTX instrumentation, `nsys`/`ncu` plumbing, benchmark scripts) is
-> complete and the tables below are deliberately left as `_TBD_` templates rather
-> than populated with unverified figures. See the disclaimer above. TL;DR: the repo is a **skeleton** with the measurement harness in place, but without
-> any verified throughput or profiling numbers due to me losing access to the original cluster right when my measurement jobs were in the queue :(
+> complete, and the tables below are deliberately left as `_TBD_` templates rather
+> than populated with unverified figures. See the note above for why.
+>
+> **Next up: an H100 campaign, planned for August 2026.** It fills the throughput
+> table, sweeps the TP/DP split at a constant eight GPUs, and measures the same
+> eight GPUs once over NVLink inside one node and once split across two nodes over
+> TCP, so the interconnect cost is isolated at equal compute.
 
 ---
 
@@ -41,13 +46,13 @@ Disclaimer! Any values or measurements that might still be hidden somewhere in t
 
 ## Throughput (NVIDIA A30, rivulet cluster)
 
-> ⚠️ **Status: measurement harness ready, numbers pending a reproducible run.**
-> The table below is a **template to fill from real A30 runs** — left blank on
-> purpose rather than populated with unverified figures. Each row is the `tok/s`
-> line that the stage's `train.py` prints (`batch · seq · steps · replicas /
-> elapsed`, total tokens/s across all GPUs).
-> Stages 1–2 use a smaller model; stages 3–5 a larger one — only within-group
-> comparisons are meaningful.
+> **Status: measurement harness ready, numbers pending the H100 campaign (planned
+> for August 2026).** The table below is a template to be filled from real runs,
+> left blank on purpose rather than populated with unverified figures. Each row is
+> the `tok/s` line that the stage's `train.py` prints (`batch · seq · steps ·
+> replicas / elapsed`, total tokens/s across all GPUs).
+> Stages 1 and 2 use a smaller model, stages 3 to 5 a larger one, so only
+> within-group comparisons are meaningful.
 
 | Stage | GPUs | Config            | tok/s | Notes |
 |-------|------|-------------------|-------|-------|
@@ -333,7 +338,7 @@ In a Stage 4 profile you can see both communication types at different scales:
 
 ## Reproducing on a different cluster
 
-It was quite the hustle to even get the A30 cluster to run NCCL correctly to even enable me debug the code, thats why the slurm scripts look very messy
+It was quite the hassle to get the A30 cluster to run NCCL correctly at all, which is why the SLURM scripts look messy.
 
 Replace the Spack CUDA path in `slurm/common.sh` and `slurm/run_setup.sh` with your
 local CUDA installation. The `cuda_to_wheel_tag` function in `setup_cluster.sh` maps
